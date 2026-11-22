@@ -387,9 +387,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=201"></script>
+<script src="backend.js?v=202"></script>
 <script>
-const APP_VERSION="201";
+const APP_VERSION="202";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -457,7 +457,20 @@ const ownValue = (a) => isFund(a) || isProp(a) || isLife(a) || isBond(a) || isOp
    payoff at today's levels (the levels kept in the Indices tab), or a Price
    mark's amount when a statement gave one. Operations: Buy (face), Fee,
    Sell (redemption, negative), Price (a market value, the amount). */
-const indexAt = (symbol, end) => { let best = null; for (const r of (store.indices||[])) if (r.symbol===symbol && r.date <= end && (!best || r.date > best.date)) best = r; return best; };
+/* Live quotes (v202): what the script fetched for this month - a fund's
+   price, an index's level - is kept on this device only (store.quotes,
+   store.liveLevels) and shown wherever the day asked is on or after it.
+   Only a month that has ended keeps its last quote, in the sheet. */
+const liveQuote = (a, f, end) => { const q = (store.quotes||{})[a.key + '|' + f.name]; return q && q.price > 0 && q.date <= end ? q : null; };
+/* the latest Price mark at or before the day, or the live quote when it is newer: { date, price, id } */
+function priceMarkAt(a, f, end){
+  let last = null; for (const o of fundOps(a, f.name)) if (o.kind==='Price' && o.price > 0 && o.date <= end && (!last || o.date >= last.date)) last = o;
+  const q = liveQuote(a, f, end);
+  return q && (!last || q.date > last.date) ? { id:'live-now', date:q.date, price:q.price, note:'quoted ' + (q.symbol||'') } : last;
+}
+const indexAt = (symbol, end) => { let best = null; for (const r of (store.indices||[])) if (r.symbol===symbol && r.date <= end && (!best || r.date > best.date)) best = r;
+  const lv = (store.liveLevels||{})[symbol]; if (lv && lv.close > 0 && lv.date <= end && (!best || lv.date > best.date)) best = { symbol, date:lv.date, close:lv.close };
+  return best; };
 function notePayoff(t, worst){
   const lev = t.participation!=null && t.participation!=='' && isFinite(+t.participation) ? +t.participation : 1, cap = t.cap!=null && t.cap!=='' ? +t.cap/100 : null, bar = t.barrier!=null && t.barrier!=='' ? +t.barrier/100 : 0;
   if (worst >= 0) { const g = worst*lev; return 1 + (cap!=null ? Math.min(g, cap) : g); }
@@ -664,7 +677,7 @@ function fundAt(a, f, end){
   }
   const paid = ops.reduce((t,o)=> o.kind==='Buy' ? t+(o.amount||0) : o.kind==='Sell' ? t-Math.abs(o.amount||0) : t, 0);
   const prices = ops.filter((o)=>o.kind==='Price' && o.price>0).sort((x,y)=>x.date<y.date?-1:1);
-  const last = prices[prices.length-1];
+  const last = priceMarkAt(a, f, end);
   /* shares held: the latest mark that counted them (a live quote marks the
      price alone), moved by every buy, sale, dividend or fee since it (a sale
      sold out leaves no mark behind) */
@@ -684,7 +697,7 @@ const r3 = (v) => Math.round((v+Number.EPSILON)*1e3)/1e3;
    source go under "—". */
 function fundSources(a, f, end){
   const ops = fundOps(a, f.name).filter((o)=>o.date <= end && o.kind!=='Price');
-  const price = (fundOps(a, f.name).filter((o)=>o.kind==='Price' && o.price>0 && o.date <= end).sort((x,y)=>x.date<y.date?-1:1).pop()||{}).price;
+  const price = (priceMarkAt(a, f, end)||{}).price;
   const by = {};
   for (const o of ops) { const k = o.src || '—'; const b = by[k] = by[k] || { src:k, shares:0, paid:0, amount:0 };
     b.shares += (o.kind==='Sell' || o.kind==='Fee') ? -Math.abs(o.shares||0) : (o.shares||0);
@@ -1365,31 +1378,64 @@ function readLive(tab){
     .filter((o)=>o.kind==='price' || o.kind==='ibond' || o.kind==='index')
     .map((o)=>({ ...o, date: o.date instanceof Date ? o.date.toISOString().slice(0,10) : String(o.date||'').slice(0, o.kind==='ibond' ? 7 : 10), price:+o.price, fixed: o.fixed==='' || o.fixed==null ? 0 : +o.fixed }));
 }
-/* Each live row becomes the app's own: a Price mark on the fund (id live-…,
-   once per market day), a rate announcement (where new). What was taken is
-   marked for the sheet, so the record tabs hold it from then on. */
+/* What the script fetched (the Live tab: a row per fund and market day, the
+   indices' month ends and latest day, the I bond rates). This month's latest
+   price or level is kept on this device and shown (store.quotes,
+   store.liveLevels) - never written. A month that has ended keeps its last
+   quote: a Price mark on the fund (id live-…), a level in the Indices tab -
+   written by an unlocked device only, so a locked one has nothing waiting.
+   Counts: prices and levels newly shown or kept, rate announcements. */
 function absorbLive(rows){
-  let prices = 0, rates = 0, levels = 0;
+  let prices = 0, rates = 0, levels = 0, kept = false;
+  const month = TODAY().slice(0,7), keep = !store.locked;
+  const quotes = store.quotes = store.quotes || {}, live = store.liveLevels = store.liveLevels || {}, series = store.liveSeries = store.liveSeries || {};
+  const since = new Date(Date.now() - 400*864e5).toISOString().slice(0,10); let days = false;
+  const byFund = new Map(), byIndex = new Map();
   for (const o of rows || []) {
-    if (o.kind==='index') { if (takeIndex(String(o.symbol||'').trim(), o.date, o.price)) { levels++; markDirty('Indices'); } continue; }
+    if (o.kind==='index') { const sym = String(o.symbol||'').trim(); if (!sym || !/^\d{4}-\d{2}-\d{2}$/.test(o.date) || !(o.price > 0)) continue;
+      if (!byIndex.has(sym)) byIndex.set(sym, []); byIndex.get(sym).push(o); continue; }
     if (o.kind==='price') {
       const a = store.accounts.find((x)=>same(x.key, o.account)); if (!a || !isFund(a)) continue;
       const f = fundsOf(a).find((x)=>same(x.name, o.fund)); if (!f || !/^\d{4}-\d{2}-\d{2}$/.test(o.date) || !(o.price > 0)) continue;
       if (o.currency && o.currency !== a.currency) continue;
-      const id = 'live-' + a.key + '-' + String(f.name).replace(/[^A-Za-z0-9]/g, '').slice(0,12) + '-' + o.date;
-      const list = opsOf(a.key); if (list.some((x)=>x.id===id)) continue;
-      list.push({ id, date:o.date, fund:f.name, kind:'Price', amount:null, price:Math.round(o.price*10000)/10000, name:'', note:'quoted ' + (o.symbol||''), tag:'', splits:[], budget:'', oneoff:false });
-      markDirty(a.key); prices++;
+      const k = a.key + '|' + f.name; if (!byFund.has(k)) byFund.set(k, { a, f, rows:[] }); byFund.get(k).rows.push(o);
     } else if (o.kind==='ibond') {
-      if (!/^\d{4}-\d{2}$/.test(o.date) || !isFinite(o.price)) continue;
+      if (!keep || !/^\d{4}-\d{2}$/.test(o.date) || !isFinite(o.price)) continue;
       const row = { month:o.date, inflation:r2(o.price), fixed:r2(o.fixed||0) };
       const have = ibondTable().find((x)=>x[0]===row.month);
       if (have && have[1]===row.inflation && have[2]===row.fixed) continue;
       store.ibond = (store.ibond||[]).filter((x)=>x.month!==row.month).concat([row]); markDirty('Config'); rates++;
     }
   }
-  if (prices || rates || levels) { warnMemo = null; save(); }
-  return { prices, rates, levels };
+  /* the last row of each month: an ended month's is kept, this month's shown */
+  const lastByMonth = (list) => { const by = {}; for (const o of list) { const m = o.date.slice(0,7); if (!by[m] || o.date >= by[m].date) by[m] = o; } return by; };
+  for (const [k, { a, f, rows: list }] of byFund) {
+    const by = lastByMonth(list);
+    for (const m of Object.keys(by).sort()) { const o = by[m];
+      if (m < month) { if (!keep) continue;
+        const id = 'live-' + a.key + '-' + String(f.name).replace(/[^A-Za-z0-9]/g, '').slice(0,12) + '-' + o.date;
+        const ops = opsOf(a.key); if (ops.some((x)=>x.id===id)) continue;
+        ops.push({ id, date:o.date, fund:f.name, kind:'Price', amount:null, price:Math.round(o.price*10000)/10000, name:'', note:'quoted ' + (o.symbol||'') + ', month end', tag:'', splits:[], budget:'', oneoff:false });
+        markDirty(a.key); prices++; kept = true; }
+      else if (m === month) { const q = quotes[k], p = Math.round(o.price*10000)/10000;
+        if (!q || q.date < o.date || (q.date === o.date && q.price !== p)) { quotes[k] = { date:o.date, price:p, symbol:String(o.symbol||'') }; prices++; } } }
+  }
+  for (const [sym, list] of byIndex) {
+    /* the days, for the charts: this device only */
+    const d = list.filter((o)=>o.date >= since).map((o)=>({ date:o.date, close:Math.round(o.price*100)/100 })).sort((x,y)=>x.date<y.date?-1:1)
+      .filter((o,i,l)=>!i || l[i-1].date!==o.date);
+    if (d.length > 2 && JSON.stringify(d) !== JSON.stringify(series[sym])) { series[sym] = d; days = true; }
+    const by = lastByMonth(list);
+    for (const m of Object.keys(by).sort()) { const o = by[m];
+      if (m < month) { if (keep && takeIndex(sym, o.date, o.price)) { levels++; kept = true; markDirty('Indices'); } }
+      else if (m === month) { const lv = live[sym], c = Math.round(o.price*100)/100;
+        if (!lv || lv.date < o.date || (lv.date === o.date && lv.close !== c)) { live[sym] = { date:o.date, close:c }; levels++; } } }
+  }
+  /* a quote from a month now over has done its part: its month end is in the sheet */
+  for (const k of Object.keys(quotes)) if (String(quotes[k].date).slice(0,7) < month) delete quotes[k];
+  for (const k of Object.keys(live)) if (String(live[k].date).slice(0,7) < month) delete live[k];
+  if (prices || rates || levels || days) { warnMemo = null; save(); }
+  return { prices, rates, levels, kept: kept || rates > 0 };
 }
 /* Ask the script to fetch now, keep what comes back, send it on. Quiet: the
    once-a-day call at start, which says nothing when it fails. */
@@ -1400,7 +1446,7 @@ async function liveNow(quiet){
     const j = await BK.live(store.backend);
     const got = absorbLive(j.rows||[]);
     store.liveAt = TODAY(); store.liveTook = { at: new Date().toISOString(), prices: got.prices||0, levels: got.levels||0, rates: got.rates||0 }; store.backendVersion = j.backend; save();
-    if ((got.prices || got.rates || got.levels) && !store.locked) pushSoon();
+    if (got.kept && !store.locked) pushSoon();
     state.sync={ msg:'Live: ' + got.prices + ' price' + (got.prices===1?'':'s') + ', ' + got.levels + ' index level' + (got.levels===1?'':'s') + ', ' + got.rates + ' rate announcement' + (got.rates===1?'':'s') + ' · ' + new Date().toTimeString().slice(0,5) };
   } catch (e) { if (quiet) return; state.sync={ msg:e.message, bad:true }; }
   render();
@@ -1447,7 +1493,7 @@ async function pullNow(keep, keepMissing){
   store.backendVersion=j.backend; store.syncedAt=new Date().toISOString(); save();
   /* what the script fetched since: taken in, and sent on to the record tabs */
   const took = absorbLive(readLive(tab('Live')));
-  if ((took.prices || took.rates || took.levels) && !store.locked) pushSoon();
+  if (took.kept && !store.locked) pushSoon();
   return got;
 }
 /* A change to the model: keep it, show it, send the tabs it touched. */
@@ -3359,7 +3405,7 @@ function fundAccountPage(a){
   const listed = shown.length ? shown : funds;
   const fmtSh = (v) => v.toLocaleString('en-US', { maximumFractionDigits:3 });
   const growthPct = at.paid > 0 ? Math.round(at.interest / at.paid * 1000) / 10 : null;
-  const mark = inv ? fundOps(a, f.name).filter((o)=>o.kind==='Price' && o.price > 0 && o.date <= end).sort(newest())[0] : null;
+  const mark = inv ? priceMarkAt(a, f, end) : null;
   const viewChipsF = rot('data-fview', hist?'history':'year', [['year','This year'],['history','History']]);
   return widget + `
   <div class="card">
@@ -4154,12 +4200,71 @@ function notesPage(a){
       <tbody>${rows.map((r)=>`<tr><td>${esc(noteShort(r.f))}</td><td>${money(r.n.paid, a.currency)}</td><td><b>${r.n.redeemed ? '<span class="muted" style="font-weight:400">redeemed</span>' : money(r.n.value, a.currency)}</b></td><td style="color:${r.n.interest<0?'var(--bad)':'var(--good)'}">${money(r.n.interest, a.currency)}${r.n.paid>0?'<div class="muted" style="font-size:11px">'+pctS(r.n.interest/r.n.paid)+'</div>':''}</td><td class="${r.n.redeemed?'muted':''}">${esc(noteEnd(r.f, r.n))}</td></tr>`).join('')}
       ${hasCash ? `<tr><td>Cash</td><td>—</td><td><b>${money(cash, a.currency)}</b></td><td>—</td><td>—</td></tr>` : ''}
       <tr class="sum"><td>Total</td><td>${money(paid, a.currency)}</td><td>${money(value, a.currency)}</td><td style="color:${value-paid<0?'var(--bad)':'var(--good)'}">${money(r2(value-paid), a.currency)}${paid>0?'<div class="muted" style="font-size:11px">'+pctS((value-paid)/paid)+'</div>':''}</td><td></td></tr></tbody></table></div>` : ''}
-    <div class="chips" style="margin-top:10px">${funds.map((x)=>`<button class="chip ${x===f?'on':''}" data-nsel="${esc(x.name)}">${esc(noteShort(x))}</button>`).join('')}</div>
+    <div class="chips" style="margin-top:10px">${[['notes','Notes'],['indices','Indices']].map(([k,l])=>`<button class="chip ${(state.npage||'notes')===k?'on':''}" data-npage="${k}">${l}</button>`).join('')}</div>
+    ${state.npage==='indices' ? '' : `<div class="chips" style="margin-top:6px">${funds.map((x)=>`<button class="chip ${x===f?'on':''}" data-nsel="${esc(x.name)}">${esc(noteShort(x))}</button>`).join('')}</div>`}
   </div>
-  ${f ? noteCard(a, f, Y, end, hist) + noteChartCard(a, f, Y, hist) + noteTable(a, f, Y, end, hist) : `<div class="card"><h2>Notes</h2><div class="hint" style="margin-top:0">No note yet.</div></div>`}
-  ${notesOps(a, f, Y)}
+  ${state.npage==='indices' ? indicesCard(a) : (f ? noteCard(a, f, Y, end, hist) + noteChartCard(a, f, Y, hist) + noteTable(a, f, Y, end, hist) : `<div class="card"><h2>Notes</h2><div class="hint" style="margin-top:0">No note yet.</div></div>`) + notesOps(a, f, Y)}
   <div style="height:56px"></div>
   <div class="closebar"><button class="btn" data-accback="1">Close</button></div>`;
+}
+/* ---- the indices the notes follow (v202) ----
+   Every level known for an index, by day: the month ends kept in the
+   Indices tab, the days this device fetched, today's live level. */
+function indexSeries(symbol){
+  const by = {};
+  for (const r of (store.indices||[])) if (r.symbol===symbol && r.close > 0) by[r.date] = r.close;
+  for (const r of ((store.liveSeries||{})[symbol]||[])) if (r.close > 0) by[r.date] = r.close;
+  const lv = (store.liveLevels||{})[symbol]; if (lv && lv.close > 0) by[lv.date] = lv.close;
+  return Object.keys(by).sort().map((d)=>({ date:d, close:by[d] }));
+}
+const levelOn = (list, d) => { let v = null; for (const r of list) { if (r.date > d) break; v = r; } return v; };
+const INDEX_RANGES = [['1w','Last week'],['1m','Last month'],['3m','3 months'],['ytd','Year to date'],['all','Since opened']];
+const INDEX_COLORS = ['#3b82f6','#4ade80','#fbbf24','#f472b6','#a78bfa','#22d3ee'];
+/* the indices of the notes still held, each once */
+function notesIndices(a, end){
+  const out = [];
+  for (const f of notesOf(a)) { if (noteAt(a, f, end).redeemed) continue;
+    for (const i of ((f.terms||{}).indices||[])) if (i && i.symbol && !out.some((x)=>x.symbol===i.symbol)) out.push({ symbol:i.symbol, name:i.name||i.symbol }); }
+  return out;
+}
+/* the day a range starts from: its level there is the base */
+function indexRangeStart(a, key, today){
+  const t = new Date(today + 'T00:00:00Z');
+  if (key==='1w') return new Date(t - 7*864e5).toISOString().slice(0,10);
+  if (key==='1m' || key==='3m') { const d = new Date(t); d.setUTCMonth(d.getUTCMonth() - (key==='1m' ? 1 : 3)); return d.toISOString().slice(0,10); }
+  if (key==='ytd') return (+today.slice(0,4) - 1) + '-12-31';
+  const first = opsOf(a.key).map((o)=>o.date).sort()[0];
+  return first || today;
+}
+/* per index: the level now, its change over the range and since the year began; the chart's points in % */
+function indexMoves(a, key){
+  const today = TODAY(), list = notesIndices(a, today), from = indexRangeStart(a, key, today), ytdFrom = indexRangeStart(a, 'ytd', today);
+  const rows = list.map((i)=>{ const ser = indexSeries(i.symbol), now = levelOn(ser, today), base = levelOn(ser, from) || ser.find((r)=>r.date > from) || null, y0 = levelOn(ser, ytdFrom);
+    return { ...i, ser, now, base, ret: now && base ? now.close / base.close - 1 : null, ytd: now && y0 ? now.close / y0.close - 1 : null }; });
+  const dates = [...new Set(rows.flatMap((r)=>r.ser.filter((p)=>p.date > from && p.date <= today).map((p)=>p.date)))].sort();
+  const lab = (d) => key==='all' ? MON[+d.slice(5,7)-1] + ' ' + d.slice(2,4) : dShort(d);
+  const ok = rows.filter((r)=>r.base);
+  const pts = ok.length ? [{ label: lab(from), values: Object.fromEntries(ok.map((r)=>[r.symbol, 0])) }]
+    .concat(dates.map((d)=>({ label: lab(d), values: Object.fromEntries(ok.map((r)=>{ const l = levelOn(r.ser, d); return [r.symbol, l ? Math.round((l.close / r.base.close - 1) * 10000) / 100 : 0]; })) }))) : [];
+  const series = ok.map((r, k)=>({ key:r.symbol, label:r.name, color:INDEX_COLORS[k % INDEX_COLORS.length], fmt:(v)=>(v>0?'+':'') + v.toFixed(1) + '%' }));
+  return { rows, pts, series, from, daily: rows.some((r)=>((store.liveSeries||{})[r.symbol]||[]).length > 2) };
+}
+function indicesCard(a){
+  const key = INDEX_RANGES.some(([k])=>k===state.nrange) ? state.nrange : 'ytd', m = indexMoves(a, key);
+  const pc = (v) => v==null ? '<span class="muted">—</span>' : `<span style="color:${v<0?'var(--bad)':'var(--good)'}">${pctS(v)}</span>`;
+  const lvl = (r) => r.now ? r.now.close.toLocaleString('en-US', { maximumFractionDigits:2 }) : '—';
+  const asOf = m.rows.map((r)=>r.now && r.now.date).filter(Boolean).sort().pop();
+  return `
+  <div class="card">
+    <h2>Indices</h2>
+    <div class="chips" style="margin-bottom:8px">${INDEX_RANGES.map(([k,l])=>`<button class="chip ${k===key?'on':''}" style="padding:2px 9px;font-size:11.5px" data-nrange="${k}">${l}</button>`).join('')}</div>
+    ${m.rows.length ? (m.pts.length > 1 ? `<div class="legend">${m.series.map((sr)=>`<span><i style="background:${sr.color}"></i>${esc(sr.label)}</span>`).join('')}</div>${rangePlot(m.pts, m.series, 0, m.pts.length-1)}`
+      : `<div class="hint" style="margin-top:0">No level in this range yet.</div>`)
+      + `<div style="overflow-x:auto"><table class="fx" style="margin-top:8px"><thead><tr><th>Index</th><th>Level</th>${key==='ytd' ? '' : '<th>' + esc(INDEX_RANGES.find(([k])=>k===key)[1]) + '</th>'}<th>Year to date</th></tr></thead>
+      <tbody>${m.rows.map((r)=>`<tr><td>${esc(r.name)}</td><td>${lvl(r)}</td>${key==='ytd' ? '' : '<td>' + pc(r.ret) + '</td>'}<td>${pc(r.ytd)}</td></tr>`).join('')}</tbody></table></div>
+    <div class="hint" style="margin:4px 0 0">${asOf ? 'Levels as of ' + dLabel(asOf) + ' · from ' + dLabel(m.from) : ''}${!m.daily && key!=='all' ? ' · day by day once the backend sends the daily levels (v7)' : ''}</div>`
+      : `<div class="hint" style="margin-top:0">No note held.</div>`}
+  </div>`;
 }
 function noteCard(a, f, Y, end, hist){
   const t = f.terms || {}, n = noteAt(a, f, end);
@@ -6246,6 +6351,8 @@ function wire(){
 
   /* market-linked notes: views and operations */
   const notesAcc = () => { const a = store.accounts.find((x)=>x.key===state.account); return a && isNotes(a) ? a : null; };
+  document.querySelectorAll('[data-npage]').forEach((el)=>el.onclick=()=>{ state.npage=el.dataset.npage; state.page=null; render(); });
+  document.querySelectorAll('[data-nrange]').forEach((el)=>el.onclick=()=>{ state.nrange=el.dataset.nrange; render(); });
   document.querySelectorAll('[data-nsel]').forEach((el)=>el.onclick=()=>{ state.nfund=el.dataset.nsel; state.page=null; state.nbLo=state.nbHi=null; render(); });
   document.querySelectorAll('[data-nhist]').forEach((el)=>el.onclick=()=>{ state.nview=el.dataset.nhist; state.nbLo=state.nbHi=null; render(); });
   if ((state.tab==='account' || state.tab==='kids') && state.account) { const na = store.accounts.find((x)=>x.key===state.account); const nf = na && isNotes(na) ? noteNowOf(na) : null;
@@ -6918,10 +7025,14 @@ render();
 if (connected() && !store.categories.length && !store.people.length && !store.accounts.length && !store.budgets.length && !store.rates.length) {
   pullNow().then(()=>render()).catch(()=>{});
 }
-/* Once a day: the script fetches the live prices and rates, the app keeps them. */
-if (connected() && !store.locked && String(store.liveAt||'') < TODAY()) liveNow(true);
-/* Today's rate, every open; redraw if the Currency tab is showing. */
-refreshLive().then((ok)=>{ if (ok && state.tab==='settings' && state.settings==='fx') render(); });
+/* Every open, locked or not: the script fetches the live prices, index
+   levels and rates (it writes its own Live tab, nothing of yours), the app
+   shows them; today's exchange rate too. Again on coming back to the app
+   after ten minutes away. */
+const liveOpen = () => { if (connected()) liveNow(true); refreshLive().then((ok)=>{ if (ok) render(); }); };
+liveOpen();
+if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', ()=>{
+  if (document.visibilityState==='visible' && Date.now() - Date.parse((store.liveTook && store.liveTook.at) || 0) > 10*60e3) liveOpen(); });
 
 /* The backend version shown in About is whatever the script answered last.
    Ask again on every start, so a redeploy - and a hard reload - shows. */

@@ -15,7 +15,7 @@
  * Tally never requires redeploying this.
  */
 
-var BACKEND_VERSION = 6;
+var BACKEND_VERSION = 7;
 
 /* ── configure ─────────────────────────────────────────────────────────── */
 var SHEET_ID = 'PUT_YOUR_SPREADSHEET_ID_HERE';
@@ -246,7 +246,9 @@ function indexSymbols() {
   });
   return Object.keys(out).map(function (s) { return { symbol: s, name: out[s] }; });
 }
-/* three years of daily closes: the last trading day of each month, and the latest day */
+/* three years of daily closes: the last trading day of each month, and
+   every trading day of the last 400 days (the app keeps the month ends in
+   the Indices tab and the days on the device, for its week to year charts) */
 function indexHistory(symbol) {
   var url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(symbol) + '?range=3y&interval=1d';
   var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { 'User-Agent': 'Mozilla/5.0' } });
@@ -254,15 +256,15 @@ function indexHistory(symbol) {
   var j = JSON.parse(res.getContentText());
   var r = j && j.chart && j.chart.result && j.chart.result[0]; if (!r) return [];
   var ts = r.timestamp || [], cl = ((r.indicators || {}).quote || [{}])[0].close || [];
-  var byMonth = {}, last = null;
+  var byMonth = {}, days = {}, since = new Date(Date.now() - 400 * 864e5).toISOString().slice(0, 10);
   for (var i = 0; i < ts.length; i++) {
     if (cl[i] == null) continue;
     var d = new Date(ts[i] * 1000).toISOString().slice(0, 10);
-    byMonth[d.slice(0, 7)] = [d, cl[i]]; last = [d, cl[i]];
+    byMonth[d.slice(0, 7)] = [d, cl[i]];
+    if (d >= since) days[d] = cl[i];
   }
-  var out = Object.keys(byMonth).sort().map(function (m) { return { date: byMonth[m][0], close: Math.round(byMonth[m][1] * 100) / 100 }; });
-  if (last && !out.some(function (x) { return x.date === last[0]; })) out.push({ date: last[0], close: Math.round(last[1] * 100) / 100 });
-  return out;
+  Object.keys(byMonth).forEach(function (m) { days[byMonth[m][0]] = byMonth[m][1]; });
+  return Object.keys(days).sort().map(function (d) { return { date: d, close: Math.round(days[d] * 100) / 100 }; });
 }
 
 /* The invested funds and their symbols, from Config's fund rows (Kind fund,
