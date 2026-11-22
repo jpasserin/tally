@@ -387,9 +387,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=202"></script>
+<script src="backend.js?v=203"></script>
 <script>
-const APP_VERSION="202";
+const APP_VERSION="203";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -5898,8 +5898,8 @@ function render(){
    then reload from the network, so a fresh deploy is picked up on the spot. */
 async function hardReload(){
   try {
-    if (navigator.serviceWorker) for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
-    if (typeof caches !== 'undefined') for (const k of await caches.keys()) await caches.delete(k);
+    if (navigator.serviceWorker) for (const r of await navigator.serviceWorker.getRegistrations()) if (r.scope === new URL('./', location.href).href) await r.unregister();
+    if (typeof caches !== 'undefined') for (const k of await caches.keys()) if (k.startsWith('tally-v')) await caches.delete(k);
   } catch (e) { /* nothing to clear */ }
   location.reload();
 }
