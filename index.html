@@ -230,10 +230,12 @@
   .bkfix{align-items:center}
   .bkfn{flex:1;min-width:0;font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .bkday .cap.dcap{font-size:12.5px;padding:2px 10px}
-  .bkop.off .bkn input[type=text],.bkop.off .bkdesc>span:first-child,.bkop.off .bkt,.bkop.off .bkmore{opacity:.4}
+  .bkop.off .bkn input[type=text],.bkop.off .bkdesc>span:first-child,.bkop.off .bkdesc textarea,.bkop.off .bkt,.bkop.off .bkmore{opacity:.4}
   .bkon{flex:none;align-self:center;margin:0 2px 0 0}
   .bkdesc{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin:4px 0 0 26px}
   .bkdesc>span:first-child{color:var(--muted);font-size:11px;line-height:1.3;overflow-wrap:anywhere;min-width:0}
+  .bkdesc textarea{flex:1;min-width:0;color:var(--muted);font:inherit;font-size:11px;line-height:1.3;padding:4px 6px;border:1px solid var(--line);border-radius:6px;background:transparent;resize:vertical;field-sizing:content;min-height:0}
+  .bkdesc textarea:focus{color:var(--txt)}
   .bkamt{white-space:nowrap;font-weight:700;font-size:13px;font-variant-numeric:tabular-nums}
   .bkn .bbox .bbtn{height:30px;font-size:11px}
   .bkmore .bbox .bktl{left:0;right:auto}     /* the button sits at the row's left here: the list opens rightwards, inside the sheet */
@@ -387,9 +389,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=203"></script>
+<script src="backend.js?v=204"></script>
 <script>
-const APP_VERSION="203";
+const APP_VERSION="204";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -4480,7 +4482,7 @@ function bankPlan(a, parsed){
   for (const r of sorted) { const cd = cardDay(r.detail); if (cd) { const o = pick(r, (o)=>cardDay(o.note)===cd, 14); if (o) have.set(r, o); } }
   for (const r of sorted) if (!have.has(r)) { const cd = cardDay(r.detail); const o = pick(r, (o)=>{ const oc = cardDay(o.note); return !cd || !oc || oc===cd; }, 3); if (o) have.set(r, o); }
   const rows = sorted.map((r)=>{ const o = have.get(r) || null, name = bankName(r), tag = o ? '' : bankTag(a, name);
-    return { ...r, have:o, name, tag, note: r.detail.slice(0, 160), name0:name, tag0:tag, pending: !!asOf && r.date > asOf }; });
+    return { ...r, have:o, name, tag, note: r.detail.slice(0, 160), note0: r.detail.slice(0, 160), name0:name, tag0:tag, pending: !!asOf && r.date > asOf }; });
   /* only what came from the bank moves - its wording names the card day, or is the bank's own; a row typed by hand keeps its day */
   const fromBank = (o, r) => (cardDay(o.note) && cardDay(o.note)===cardDay(r.detail)) || (!!o.note && o.note===r.detail.slice(0, 160));
   const moves = rows.filter((r)=>r.have && fromBank(r.have, r) && (r.have.date!==r.date || (pendingWording(r.have.note) && !pendingWording(r.detail)))).map((r)=>({ o:r.have, r, on:true }));
@@ -4607,7 +4609,7 @@ function bankSheet(p, a){
       ${d.items.map((i)=>{ const r = pl.news[i]; return `
       <div class="bkop${r.on===false?' off':''}">
         <div class="bkn"><span class="ck bkon ${r.on===false?'':'on'}" data-bkon="${i}">${r.on===false?'':'✓'}</span><input id="bkName${i}" type="text" value="${esc(r.name)}"><div class="bkt">${tagBox('bkTag'+i, r.tag)}</div></div>
-        <div class="bkdesc"><span>${esc(r.detail)}</span><span class="bkamt" style="color:var(--${r.amount<0?'bad':'good'})">${money(r.amount, a.currency)}</span></div>
+        <div class="bkdesc"><textarea id="bkNote${i}" rows="${Math.min(4, Math.max(1, Math.ceil(String(r.note||'').length / 45)))}" aria-label="Description">${esc(r.note||'')}</textarea><span class="bkamt" style="color:var(--${r.amount<0?'bad':'good'})">${money(r.amount, a.currency)}</span></div>
         <div class="bkn bkmore" style="margin-top:4px;align-items:center;padding-left:26px"><div style="flex:3;display:flex;min-width:0">${budgetBox('bkBud'+i, r.budget||'')}</div>
           <div class="bkt" style="align-items:center">${r.tag0 ? '' : `<label class="switch mini" style="margin:0;justify-content:flex-start;gap:6px"><input type="checkbox" id="bkRule${i}"${r.rule?' checked':''}><span class="track"></span><span>Make rule</span></label>`}</div></div>
       </div>`; }).join('')}`).join('') : `<div class="hint">Nothing new.</div>`}
@@ -4621,14 +4623,14 @@ function bankSheet(p, a){
     </div>
   </div>`;
 }
-/* the names and tags as typed, back into the plan (a tag typed in part becomes the first tag starting so; one no tag matches is kept as typed and refused by Add); whether any differs from what was suggested */
+/* the names, tags and descriptions as typed, back into the plan (a tag typed in part becomes the first tag starting so; one no tag matches is kept as typed and refused by Add); whether any differs from what was suggested */
 function readBank(){
   const p = state.page; if (!p || p.kind!=='bank') return false;
   let dirty = false;
-  p.plan.news.forEach((r,i)=>{ const nm = document.getElementById('bkName'+i), tg = document.getElementById('bkTag'+i), bd = document.getElementById('bkBud'+i), rl = document.getElementById('bkRule'+i);
-    if (nm) r.name = nm.value; if (tg) { const t = tagResolve(tg.value); r.tag = t==null ? tg.value.trim() : t; r.badTag = t==null; }
+  p.plan.news.forEach((r,i)=>{ const nm = document.getElementById('bkName'+i), tg = document.getElementById('bkTag'+i), bd = document.getElementById('bkBud'+i), rl = document.getElementById('bkRule'+i), nt = document.getElementById('bkNote'+i);
+    if (nm) r.name = nm.value; if (nt) r.note = nt.value.replace(/\s+/g, ' ').trim(); if (tg) { const t = tagResolve(tg.value); r.tag = t==null ? tg.value.trim() : t; r.badTag = t==null; }
     if (bd) r.budget = bd.value || ''; if (rl) r.rule = !!rl.checked;
-    if (r.name !== r.name0 || r.tag !== r.tag0 || r.budget || r.rule || r.on===false) dirty = true; });
+    if (r.name !== r.name0 || r.tag !== r.tag0 || (r.note0 != null && r.note !== r.note0) || r.budget || r.rule || r.on===false) dirty = true; });
   if (p.plan.changes.some((c)=>!c.on) || p.plan.moves.some((m)=>!m.on) || p.plan.gone.some((x)=>x.on)) dirty = true;
   return dirty;
 }
