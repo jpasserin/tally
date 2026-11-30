@@ -389,9 +389,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=204"></script>
+<script src="backend.js?v=205"></script>
 <script>
-const APP_VERSION="204";
+const APP_VERSION="205";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -1456,8 +1456,11 @@ async function liveNow(quiet){
 async function pullNow(keep, keepMissing){
   keep = (keep || []).slice();
   const j = await BK.pull(store.backend);
+  for (const d of dirty()) if (!keep.includes(d)) keep.push(d);     /* edited while the read was on its way: kept as well */
   if (!j.tabs) throw new Error('The sheet answered with no tabs.');
   const tab = (n) => j.tabs.find((t)=>t.name===n);
+  /* a sheet with no Config does not empty a device that holds one (Sync's read keeps it, below) */
+  if (!keepMissing && !tab('Config') && (store.accounts.length || store.categories.length)) throw new Error('The sheet has no Config tab · nothing read');
   /* Sync's read: what the sheet does not have yet is this device's to send, not to lose */
   if (keepMissing) { if (!tab('Config')) keep.push('Config'); for (const a of store.accounts) if (!tab(a.key) && !keep.includes(a.key)) keep.push(a.key); }
   /* Config kept (edits waiting here): accounts only the sheet knows (made on another device) still come in */
@@ -7021,17 +7024,18 @@ function wire(){
 if (!store.locked && tidyCategories()) { markDirty('Config'); save(); pushSoon(); }
 render();
 
-/* A fresh install with a connected sheet takes its config from the sheet, so
-   a second phone starts where the first left off. A store with anything in
-   it is left alone - what is here wins until it is pushed. */
-if (connected() && !store.categories.length && !store.people.length && !store.accounts.length && !store.budgets.length && !store.rates.length) {
-  pullNow().then(()=>render()).catch(()=>{});
-}
-/* Every open, locked or not: the script fetches the live prices, index
+/* Every open reads the sheet, the way Sync does: what another device sent
+   (a fill-up, an operation, an account) comes down; a tab with edits still
+   waiting to go up from here stays as this device holds it, and they go up.
+   A fresh install starts where the other devices are. A failed read changes
+   nothing. */
+const openRead = () => !connected() ? Promise.resolve(false) : pullNow(dirty(), !store.locked)
+  .then(()=>{ if (!store.locked && dirty().length) pushSoon(); render(); return true; }).catch(()=>false);
+/* Every open, locked or not, once the sheet is read: the script fetches the live prices, index
    levels and rates (it writes its own Live tab, nothing of yours), the app
    shows them; today's exchange rate too. Again on coming back to the app
    after ten minutes away. */
-const liveOpen = () => { if (connected()) liveNow(true); refreshLive().then((ok)=>{ if (ok) render(); }); };
+const liveOpen = () => { openRead().then(()=>{ if (connected()) liveNow(true); }); refreshLive().then((ok)=>{ if (ok) render(); }); };
 liveOpen();
 if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', ()=>{
   if (document.visibilityState==='visible' && Date.now() - Date.parse((store.liveTook && store.liveTook.at) || 0) > 10*60e3) liveOpen(); });
