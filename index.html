@@ -389,9 +389,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=205"></script>
+<script src="backend.js?v=206"></script>
 <script>
-const APP_VERSION="205";
+const APP_VERSION="206";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -4554,6 +4554,53 @@ function bookRows(a, from, row){
   return bookOps(a, from).map((o,i)=>{ const r = row + i;
     return [o.date, o.name||'', (o.amount||0).toFixed(2), '=D'+(r-1)+'+C'+r, [o.tag].concat((o.splits||[]).map((sp)=>sp.tag)).filter(Boolean).join(', '), '', String(o.note||'').replace(/[\t\r\n]+/g, ' ')].join('\t'); });
 }
+/* ---- an account's operations, as a JSON file ----
+   Between two days, both counted; in the shape Settings › Data imports, so the
+   file can go back in (each operation keeps its id: nothing doubles). */
+function exportRange(p){
+  const ok = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d||'');
+  const from = ok(p.from) ? p.from : THIS_YEAR + '-01-01', to = ok(p.to) ? p.to : TODAY();
+  return from <= to ? { from, to } : { from:to, to:from };
+}
+function exportOps(a, from, to){
+  return opsOf(a.key).filter((o)=>o.date >= from && o.date <= to).slice().sort((x,y)=>x.date<y.date?-1:x.date>y.date?1:0);
+}
+function opsExportText(a, from, to){
+  return JSON.stringify({ kind:'tally-import', app:APP_VERSION, exported:new Date().toISOString(), account:a.key, currency:a.currency, from, to,
+    accounts:[{ key:a.key, currency:a.currency, type:a.type, category:a.category, owners:a.owners||[], opening:a.opening, closed:!!a.closed }],
+    ops:{ [a.key]: exportOps(a, from, to) } }, null, 1);
+}
+function saveFile(name, text){
+  const blob = new Blob([text], { type:'application/json' });
+  const l = document.createElement('a'); l.href = URL.createObjectURL(blob); l.download = name;
+  document.body.appendChild(l); l.click(); setTimeout(()=>{ URL.revokeObjectURL(l.href); l.remove(); }, 1000);
+}
+function expSheet(p, a){
+  const { from, to } = exportRange(p), list = exportOps(a, from, to), n = list.length;
+  const sum = list.reduce((s,o)=>s + (+o.amount||0), 0);
+  const quick = [['This year', THIS_YEAR + '-01-01', TODAY()], ['Last year', (THIS_YEAR-1) + '-01-01', (THIS_YEAR-1) + '-12-31'], ['All', (opsOf(a.key).map((o)=>o.date).sort()[0]) || TODAY(), TODAY()]];
+  return `
+  <div class="sheetwrap">
+    <div class="scrim" data-expclose="1"></div>
+    <div class="sheet${p.fresh?' enter':''}">
+      <h3>Download operations <span class="muted" style="font-size:12px;font-weight:600">${esc(a.key)}</span></h3>
+      <div class="chips" style="margin-bottom:8px">${quick.map(([l,f,t])=>`<button class="chip ${f===from && t===to?'on':''}" style="padding:2px 9px;font-size:11.5px" data-exprange="${f}|${t}">${l}</button>`).join('')}</div>
+      <div class="btnrow">
+        <div class="field" style="flex:1"><label>From</label><input id="exFrom" type="date" value="${esc(from)}"></div>
+        <div class="field" style="flex:1"><label>To</label><input id="exTo" type="date" value="${esc(to)}"></div>
+      </div>
+      <div class="rows">
+        <div class="row"><span class="k">Operations</span><span class="v">${n}</span></div>
+        ${n ? `<div class="row"><span class="k">Total</span><span class="v">${money(sum, a.currency)}</span></div>` : ''}
+      </div>
+      <div class="hint" style="margin-top:6px">A JSON file Settings › Data can import again.</div>
+      <div class="foot">
+        <button class="btn close" data-expclose="1">Close</button>
+        <button class="btn primary" data-expgo="1"${n?'':' disabled'}>Download ${n} operation${n===1?'':'s'}</button>
+      </div>
+    </div>
+  </div>`;
+}
 function copySheet(p, a){
   const from = /^\d{4}-\d{2}-\d{2}$/.test(p.from||'') ? p.from : TODAY();
   const row = +p.row > 0 ? Math.round(+p.row) : bookRowFor(a, from);
@@ -4651,7 +4698,7 @@ function accountPage(a){
   const ops = filterOps(yearOps, f);
   const bal = balanceAt(a, Y);
   const balConv = a.currency!==store.cur ? conv(bal, a.currency, store.cur, yearMonth(Y)) : null;
-  return (p && p.kind==='account' ? accountSheet(p) : p && p.kind==='op' ? opSheet(p, a) : p && p.kind==='bank' ? bankSheet(p, a) : p && p.kind==='copy' ? copySheet(p, a) : p && p.kind==='reimb' ? reimbSheet(p) : '') + `
+  return (p && p.kind==='account' ? accountSheet(p) : p && p.kind==='op' ? opSheet(p, a) : p && p.kind==='bank' ? bankSheet(p, a) : p && p.kind==='copy' ? copySheet(p, a) : p && p.kind==='exp' ? expSheet(p, a) : p && p.kind==='reimb' ? reimbSheet(p) : '') + `
   <div class="card">
     <h2><span style="text-transform:none;letter-spacing:0;font-size:14px;color:var(--txt)"><b>${esc(a.key)}</b></span>
       <button class="gbtn ghost" data-accedit="${store.accounts.indexOf(a)}"${LK()}>Edit</button></h2>
@@ -4665,7 +4712,7 @@ function accountPage(a){
     <h2>Operations
       <span class="fbar"><span class="muted" id="opCount">${opCountText(a, ops, f)}</span>
         <span class="fdrop"><button class="fbtn ${filterActive(f)?'act':''}" data-fopen="1">🔍</button>${f.open?filterMenu(f):''}</span>
-        <button class="gbtn" data-bankup="1"${LKY()}>↑</button><button class="gbtn" data-copyopen="1" title="rows for the book">⧉</button><button class="gbtn" data-opnew="1"${LKY()}>+</button></span></h2>
+        <button class="gbtn" data-bankup="1"${LKY()}>↑</button><button class="gbtn" data-expopen="1" title="operations as a file">↓</button><button class="gbtn" data-copyopen="1" title="rows for the book">⧉</button><button class="gbtn" data-opnew="1"${LKY()}>+</button></span></h2>
     <input type="file" id="fBank" accept=".csv,.pdf,text/csv,text/plain,application/pdf" style="display:none">
     ${filterChips(f)}
     <div id="opsList">${opRows(a, ops)}</div>
@@ -6643,6 +6690,13 @@ function wire(){
   /* rows for the book: from a day, landing on a row; copied to the clipboard, or shown to copy by hand where the clipboard is out of reach */
   document.querySelectorAll('[data-copyopen]').forEach((el)=>el.onclick=()=>{ if (!acct()) return; state.page = { kind:'copy', fresh:true, from: TODAY().slice(0,8)+'01', row:'' }; render(); state.page.fresh=false; });
   document.querySelectorAll('[data-copyclose]').forEach((el)=>el.onclick=()=>{ state.page=null; render(); });
+  document.querySelectorAll('[data-expopen]').forEach((el)=>el.onclick=()=>{ if (!acct()) return; state.page = { kind:'exp', fresh:true, from: THIS_YEAR + '-01-01', to: TODAY() }; render(); state.page.fresh=false; });
+  document.querySelectorAll('[data-expclose]').forEach((el)=>el.onclick=()=>{ state.page=null; render(); });
+  document.querySelectorAll('[data-exprange]').forEach((el)=>el.onclick=()=>{ const p = state.page; if (!p || p.kind!=='exp') return; [p.from, p.to] = el.dataset.exprange.split('|'); render(); });
+  for (const [id, k] of [['exFrom','from'],['exTo','to']]) { const e = document.getElementById(id); if (e) e.onchange=()=>{ const p = state.page; if (p && p.kind==='exp' && e.value) { p[k] = e.value; render(); } }; }
+  document.querySelectorAll('[data-expgo]').forEach((el)=>el.onclick=()=>{ const p = state.page, a = acct(); if (!p || p.kind!=='exp' || !a) return;
+    const { from, to } = exportRange(p); if (!exportOps(a, from, to).length) return;
+    saveFile('tally-' + a.key + '-' + from + '_' + to + '.json', opsExportText(a, from, to)); });
   const readCopy = ()=>{ const p = state.page; if (!p || p.kind!=='copy') return; const f = document.getElementById('cpFrom'), r = document.getElementById('cpRow'); if (f && f.value) p.from = f.value; if (r) p.row = r.value; };
   { const f = document.getElementById('cpFrom'); if (f) f.onchange=()=>{ readCopy(); state.page.row=''; state.page.msg=''; state.page.text=''; render(); }; }
   document.querySelectorAll('[data-copygo]').forEach((el)=>el.onclick=()=>{ readCopy(); const p = state.page, a = acct(); if (!p || !a) return;
