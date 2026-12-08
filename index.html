@@ -393,9 +393,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=210"></script>
+<script src="backend.js?v=211"></script>
 <script>
-const APP_VERSION="210";
+const APP_VERSION="211";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -4600,8 +4600,22 @@ function bankName(r){
 /* the tag to suggest: a known name's tag, else the tag this name carries most in this account, then anywhere */
 function bankTag(a, name){
   const kn = nameTags(name); if (kn.length) return kn[0];
-  const count = (list) => { const c = {}; for (const o of list) if (o.tag && same(o.name, name)) c[o.tag] = (c[o.tag]||0) + 1; const best = Object.keys(c).sort((x,y)=>c[y]-c[x])[0]; return best || ''; };
-  return count(opsOf(a.key)) || count(store.accounts.flatMap((b)=>opsOf(b.key)));
+  const count = (list, fits) => { const c = {}; for (const o of list) if (o.tag && fits(o.name)) c[o.tag] = (c[o.tag]||0) + 1; const best = Object.keys(c).sort((x,y)=>c[y]-c[x])[0]; return best || ''; };
+  const all = store.accounts.flatMap((b)=>opsOf(b.key)), k = payeeKey(name), loose = (n) => samePayee(k, payeeKey(n));
+  /* the same name, on this account then any; else the same payer named otherwise */
+  return count(opsOf(a.key), (n)=>same(n, name)) || count(all, (n)=>same(n, name)) || (k ? count(opsOf(a.key), loose) || count(all, loose) : '');
+}
+/* A payer's words, for telling it named two ways: the bank's VIR / RECU / DE in front and its
+   legal form (GmbH, SAS, Inc...) and reference letters at the end left out. Two names are one
+   payer when one's words start the other's - Epic Games, Epic Games Commerce Gmbh - or run
+   together the same (EpicGames); five letters at least, so a short word fits nothing. */
+const PAYEE_FRONT = /^(?:(?:vir|virement|virt|recu|sepa|inst|instantane|de|from|prlv|prelevement)\s+)+/;
+const PAYEE_TAIL = /(?:\s+(?:gmbh|sas|sasu|sarl|sa|sca|inc|ltd|llc|plc|bv|nv|ag|corp|co|pi|ref|motif))+$/;
+const payeeKey = (n) => canonName(n).replace(PAYEE_FRONT, '').replace(PAYEE_TAIL, '').trim();
+function samePayee(k, j){
+  if (!k || !j) return false; if (k===j) return true;
+  const [a, b] = k.length <= j.length ? [k, j] : [j, k], ja = a.replace(/ /g, ''), jb = b.replace(/ /g, '');
+  return ja.length >= 5 && (b.startsWith(a+' ') || jb.startsWith(ja));
 }
 /* The day a card payment names in its wording - CARTE X4157 09/11, PAIEMENT
    CARTE DU 13/11, CARTE RETRAIT DAB ... 15/11 - as "dd/mm", '' when none. It
@@ -4634,12 +4648,13 @@ const sameMerchant = (x, y) => { const b = merchantWords(y); for (const w of mer
    they are the net. A mortgage payment is split by the Property account's
    schedule: the principal repaid on a Savings tag, the interest (and any
    insurance on top) the true cost, on the row's own tag. */
-const payOf = (name) => (store.pay||[]).find((x)=>same(x.name, name)) || null;
+const payOf = (name) => { const list = store.pay||[], k = payeeKey(name); return list.find((x)=>same(x.name, name)) || (k ? list.find((x)=>samePayee(k, payeeKey(x.name))) : null) || null; };
 const tagType = (t) => { const c = t ? catOfTag(t) : null; return c ? c.type : ''; };
 const firstTagOf = (type, re) => { const all = store.categories.filter((c)=>c.type===type).flatMap((c)=>c.tags); return all.find((t)=>re.test(t)) || all[0] || ''; };
 function taxTagFor(name){
   const p = payOf(name); if (p && p.tax && tagType(p.tax)==='Taxes') return p.tax;
-  for (const a of store.accounts) for (const o of opsOf(a.key)) if (same(o.name, name)) { const sp = (o.splits||[]).find((x)=>tagType(x.tag)==='Taxes'); if (sp) return sp.tag; }
+  const k = payeeKey(name);
+  for (const a of store.accounts) for (const o of opsOf(a.key)) if (same(o.name, name) || samePayee(k, payeeKey(o.name))) { const sp = (o.splits||[]).find((x)=>tagType(x.tag)==='Taxes'); if (sp) return sp.tag; }
   return firstTagOf('Taxes', /income|withh|imp[oô]t|federal/i);
 }
 /* a row of pay: the gross to show and whether this net is the usual one */
@@ -4730,7 +4745,7 @@ function wireTagBoxes(onchange){
     const paint = ()=>{ if (!dot) return; const c = catOfTag(tagResolve(el.value) || el.value), col = c ? typeColor(c.type) : null; dot.style.background = col || 'transparent'; dot.style.borderColor = col || 'var(--line)'; };
     const show = ()=>{ if (!box) return;
       box.innerHTML = tagHits(el.value).map((t)=>{ const c = catOfTag(t.tag); return `<button type="button" class="bopt" data-tagopt="${esc(t.tag)}"><span class="dot" style="background:${c?typeColor(c.type):'transparent'}"></span>${esc(t.tag)}<span class="cat">${esc(t.cat)}</span></button>`; }).join('');
-      box.onclick = (e)=>{ let t = e && e.target; while (t && t !== box && !(t.dataset && t.dataset.tagopt!=null)) t = t.parentNode; if (t && t !== box) { el.value = t.dataset.tagopt; box.innerHTML = ''; paint(); if (onchange) onchange(el); } }; };
+      box.onclick = (e)=>{ let t = e && e.target; while (t && t !== box && !(t.dataset && t.dataset.tagopt!=null)) t = t.parentNode; if (t && t !== box) { el.value = t.dataset.tagopt; box.innerHTML = ''; paint(); if (onchange) onchange(el); if (el.onpicked) el.onpicked(); } }; };
     el.oninput = ()=>{ show(); paint(); if (onchange) onchange(el); }; el.onfocus = show;
     el.onblur = ()=>setTimeout(()=>{ if (box && document.activeElement !== el) box.innerHTML = ''; }, 200);
     el.repaint = paint; });
@@ -6934,6 +6949,11 @@ function wire(){
     if (readBank() && !p.closeArm) { p.closeArm=true; render(); return; }
     state.page=null; render(); });
   if (state.page && state.page.kind==='bank') { const a = acct(); state.page.plan.news.forEach((r, i)=>{
+    /* a tag picked or a name typed: a credit on an Income tag, or from a payer Tally knows, is pay - its Gross block shows; off it, it goes */
+    const flip = ()=>{ readBank(); if (!(r.amount > 0)) return; const want = tagType(r.tag)==='Income' || !!payOf(r.name);
+      if (want && !r.pay) { const pl = payPlan(r.name, tagType(r.tag)==='Income' ? r.tag : '', r.amount) || payPlan(r.name, r.tag, r.amount); if (pl) { r.pay = pl; render(); } }
+      else if (!want && r.pay) { delete r.pay; render(); } };
+    const tg = document.getElementById('bkTag'+i), nm = document.getElementById('bkName'+i); if (tg) { tg.onchange = flip; tg.onpicked = flip; } if (nm) nm.onchange = flip;
     const g = document.getElementById('bkGross'+i), t = document.getElementById('bkTaxAmt'+i); if (g && t && r.pay && a) g.oninput = ()=>{ r.pay.gross = g.value.trim(); t.textContent = payTaxText(r, a); };
     const p = document.getElementById('bkPrin'+i), n = document.getElementById('bkIntAmt'+i); if (p && n && r.mort && a) p.oninput = ()=>{ r.mort.principal = p.value.trim(); n.textContent = mortIntText(r, a); }; }); }
   document.querySelectorAll('[data-bkon]').forEach((el)=>el.onclick=()=>{ readBank(); const p = state.page; if (!p || p.kind!=='bank') return;
