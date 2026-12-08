@@ -393,9 +393,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=208"></script>
+<script src="backend.js?v=209"></script>
 <script>
-const APP_VERSION="208";
+const APP_VERSION="209";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -2452,10 +2452,13 @@ function computeWarnings(){
         else if (!(rate >= 0 && rate <= 0.6)) add('paycheck', 'Pay to check', o, a, (rate < 0 ? 'the tax is negative' : 'the tax is ' + Math.round(rate*100) + '% of the gross') + ' (gross ' + money(rest, a.currency) + ')'); }
     }
     if (o.amount < 0 && isMortTag(o.tag)) {
-      const prin = -sp.filter((x)=>typeOf(x.tag)==='Savings').reduce((t,x)=>t+x.amount, 0), m = mortPlan(o.amount, o.date);
-      if (!m) add('mortinfo', 'Mortgage payment with no schedule', o, a, hasMort ? 'no Property account\'s payment is this amount on this day' : 'no Property account has a mortgage');
+      const prin = -sp.filter((x)=>typeOf(x.tag)==='Savings').reduce((t,x)=>t+x.amount, 0), m = mortPlan(o.amount, o.date), pair = m ? null : mortPair(o, a);
+      const offBy = (got, m) => m.prev!=null && Math.abs(got - m.prev) <= 1 ? ': it is the payment before\'s - is the ' + m.account + ' mortgage start a month early?' : m.next!=null && Math.abs(got - m.next) <= 1 ? ': it is the payment after\'s - is the ' + m.account + ' mortgage start a month late?' : '';
+      if (pair) { const got = -pair.x.amount, want = num(pair.m.principal); if (Math.abs(got - want) > 1) add('mortcheck', 'Principal unlike the schedule', o, a, 'the ' + (pair.x.name || pair.x.tag) + ' operation beside it is ' + money(got, a.currency) + ', the schedule says ' + money(want, a.currency) + offBy(got, pair.m)); }
+      else if (m && m.lead) {}   /* the interest-only first payment: nothing to split */
+      else if (!m) add('mortinfo', 'Mortgage payment with no schedule', o, a, hasMort ? 'no Property account\'s payment is this amount on this day' : 'no Property account has a mortgage');
       else if (!sp.some((x)=>typeOf(x.tag)==='Savings')) add('mortsplit', 'Mortgage payment not split', o, a, 'principal ' + money(num(m.principal), a.currency) + ' by the ' + m.account + ' schedule');
-      else if (Math.abs(prin - num(m.principal)) > 1) add('mortcheck', 'Principal unlike the schedule', o, a, money(prin, a.currency) + ', the schedule says ' + money(num(m.principal), a.currency));
+      else if (Math.abs(prin - num(m.principal)) > 1) add('mortcheck', 'Principal unlike the schedule', o, a, money(prin, a.currency) + ', the schedule says ' + money(num(m.principal), a.currency) + offBy(prin, m));
     }
   }
   /* accounts */
@@ -2483,7 +2486,7 @@ const WARN_ABOUT = [
   ['Pay with no gross', 'Pay from a payer Tally knows (or whose other pay is split) with no tax split: the gross is missing. Use usual gross fills it when the net is the usual one; a bonus needs its gross typed.'],
   ['Pay to check', 'Pay whose split looks off: the usual gross kept for another net (a bonus not adjusted), or a tax that is negative or more than 60% of the gross.'],
   ['Mortgage payment not split', 'A payment on a mortgage tag with no principal on a Savings tag. Use schedule splits it by the Property account\'s schedule.'],
-  ['Principal unlike the schedule', 'The principal split is more than 1 away from what the schedule says for that payment: the split, or the mortgage details, may be wrong.'],
+  ['Principal unlike the schedule', 'The principal - a split, or an operation of its own on a Savings tag beside the interest - is more than 1 away from what the schedule says for that payment: it, or the mortgage details, may be wrong. Use schedule moves the difference between principal and interest; the payment stays the same.'],
   ['Mortgage payment with no schedule', 'A payment on a mortgage tag that no Property account explains: no mortgage entered, or its amount, rate, length or start does not give this payment.'],
 ];
 function warnAboutSheet(){
@@ -4655,16 +4658,31 @@ function payPlan(name, tag, amount){
 function mortPlan(amount, date){
   if (!(amount < 0)) return null;
   const DAY = 864e5, late = new Date(Date.parse(date) + 5*DAY).toISOString().slice(0,10);
-  for (const a of store.accounts) { const m = isProp(a) && a.mortgage; if (!m || propSoldBy(a, date)) continue;
+  const ptagOf = () => store.principalTag && tagType(store.principalTag)==='Savings' ? store.principalTag : firstTagOf('Savings', /principal|mortgage|house|home|property|immo|pr[eê]t/i);
+  for (const a of store.accounts) { const m = isProp(a) && a.mortgage; if (!m || (/^\d{4}-\d{2}-\d{2}/.test(a.sold||'') && date > a.sold)) continue;
+    /* the first payment, interest only (the days from the money lent to the start): nothing repaid */
+    if (+m.lead > 0 && daysApart(date, m.start) <= 5) for (const f of [1, propShare(a)]) if (Math.abs(-amount - m.lead*f) <= Math.max(0.01, m.lead*f*0.01))
+      return { account:a.key, principal:'0', tag: ptagOf(), n:0, of: Math.round(m.years*12), lead:true };
     const s = mortgageAt(m, late, true); if (!s || !s.months || date > s.end) continue;
     const r = (+m.rate||0)/1200, k = s.months - 1, P = r ? m.principal*r/(1-Math.pow(1+r,-Math.round(m.years*12))) : m.principal/Math.round(m.years*12);
-    const before = r ? m.principal*Math.pow(1+r,k) - P*(Math.pow(1+r,k)-1)/r : m.principal - P*k, interest = before * r;
+    const owedAfter = (j) => r ? m.principal*Math.pow(1+r,j) - P*(Math.pow(1+r,j)-1)/r : m.principal - P*j, prinOf = (j) => r ? P - owedAfter(j) * r : P;
+    const before = owedAfter(k), interest = before * r;
     for (const f of [1, propShare(a)]) { const due = P * f;
       if (-amount >= due*0.99 - 0.01 && -amount <= due*1.15 + 0.01) {
         const principal = r2(Math.min(-amount, (P - interest) * f));
-        const ptag = store.principalTag && tagType(store.principalTag)==='Savings' ? store.principalTag : firstTagOf('Savings', /principal|mortgage|house|home|property|immo|pr[eê]t/i);
-        return { account:a.key, principal: String(principal), tag: ptag, n: s.months, of: s.of }; } } }
+        /* the payments either side, to tell a start date a month off */
+        return { account:a.key, principal: String(principal), tag: ptagOf(), n: s.months, of: s.of, due: r2(due), prev: k > 0 ? r2(prinOf(k-1) * f) : null, next: s.months < s.of ? r2(prinOf(k+1) * f) : null }; } } }
   return null;
+}
+/* A payment kept as two operations: the interest on the mortgage tag, the
+   principal beside it (same account, within three days) on a Savings tag;
+   together, a payment the schedule gives. */
+function mortPair(o, a){
+  let best = null;
+  for (const x of opsOf(a.key)) { if (x===o || !(x.amount < 0) || (x.splits||[]).length || tagType(x.tag)!=='Savings') continue; const d = daysApart(x.date, o.date); if (d > 3) continue;
+    const m = mortPlan(r2(o.amount + x.amount), o.date); if (!m || m.lead) continue; const gap = Math.abs(-(o.amount + x.amount) - m.due);
+    if (!best || gap < best.gap - 0.005 || (Math.abs(gap - best.gap) <= 0.005 && d < best.d)) best = { x, m, d, gap }; }
+  return best;
 }
 const mortTagGuess = (tag) => /mortgage|pr[eê]t|loan|cr[eé]dit/i.test(tag||'') ? tag : (allTags().find((t)=>/mortgage/i.test(t.tag)) || {}).tag || tag;
 function bankPlan(a, parsed){
@@ -7189,6 +7207,8 @@ function wire(){
       /* Pay with no gross: the payer's usual gross, when this is the usual net */
       else if (fix==='usualgross' && o) { const p = payOf(o.name); if (p && Math.abs(o.amount - p.net) < 0.005 && tagType(p.tax)==='Taxes' && !o.splits.some((x)=>tagType(x.tag)==='Taxes') && p.gross > o.amount) { o.splits.push({ tag:p.tax, amount:r2(o.amount - p.gross) }); touched.add(a.key); } }
       /* a mortgage payment: the principal by the schedule, on the principal tag */
+      else if (fix==='schedule' && o && !mortPlan(o.amount, o.date) && mortPair(o, a)) { const pr = mortPair(o, a), pp = num(pr.m.principal), total = r2(o.amount + pr.x.amount);
+        if (pp > 0) { pr.x.amount = -pp; o.amount = r2(total + pp); touched.add(a.key); } }
       else if (fix==='schedule' && o) { const m = mortPlan(o.amount, o.date), pp = m ? num(m.principal) : NaN; if (m && tagType(m.tag)==='Savings' && pp > 0) { o.splits = o.splits.filter((x)=>tagType(x.tag)!=='Savings').concat([{ tag:m.tag, amount:-pp }]); touched.add(a.key); } }
       else if (fix==='suggest' && o) { const kn = nameTags(o.name); if (kn.length && !o.tag) { o.tag=kn[0]; o.splits=o.splits.filter((sp)=>sp.tag!==kn[0]); touched.add(a.key); } }
     }
