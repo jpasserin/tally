@@ -393,9 +393,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=207"></script>
+<script src="backend.js?v=208"></script>
 <script>
-const APP_VERSION="207";
+const APP_VERSION="208";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -2430,6 +2430,34 @@ function computeWarnings(){
     const ks = knownTags(o);
     if (ks && ks.length) { if (!knownPair(o)) add('inconsistent', 'Tagged unlike the same payee elsewhere', o, a, o.tag+' — known under '+nameTags(o.name).join(', ')); }
     else if (tags.length > 1) { const usual = tags.sort((x,y)=>t[y]-t[x])[0]; if (o.tag !== usual && t[usual] > t[o.tag] && !trusted('inconsistent', o)) add('inconsistent', 'Tagged unlike the same payee elsewhere', o, a, o.tag+' — usually '+usual); } }
+  /* pay and mortgage (v208): what the import's splits leave missing or odd.
+     Pay: an Income credit from a payer Tally knows (or whose other pay
+     carries a tax split) with no tax split; or a split that looks wrong - the
+     usual gross kept for another net (a bonus not adjusted), or a tax that is
+     negative or over 60% of the gross. Mortgage: a payment on a mortgage tag
+     that no Property schedule explains, one not split, or one whose principal
+     is more than 1 off the schedule. */
+  const lc = (t) => String(t||'').trim().toLowerCase(), typeOf = (t) => (catOf(t)||{}).type || '';
+  const taxed = new Set(); for (const {o} of all) if (o.amount > 0 && (o.splits||[]).some((x)=>typeOf(x.tag)==='Taxes')) taxed.add(lc(o.name));
+  const isMortTag = (t) => /mortgage|loan|pr[eê]t/i.test(t||'') && typeOf(t)!=='Savings';
+  const hasMort = store.accounts.some((b)=>isProp(b) && b.mortgage);
+  for (const {o,a} of judged) {
+    const sp = o.splits||[], rest = r2(o.amount - sp.reduce((t,x)=>t+x.amount, 0));
+    if (o.amount > 0 && typeOf(o.tag)==='Income') {
+      const p = payOf(o.name), tax = -sp.filter((x)=>typeOf(x.tag)==='Taxes').reduce((t,x)=>t+x.amount, 0), usualNet = p && Math.abs(o.amount - p.net) < 0.005;
+      if (!sp.some((x)=>typeOf(x.tag)==='Taxes')) { if (p || taxed.has(lc(o.name)))
+        add('nogross', 'Pay with no gross', o, a, p ? (usualNet ? 'the usual gross is ' + money(p.gross, a.currency) : 'not the usual net (' + money(p.net, a.currency) + '): a bonus? Its gross is needed') : 'no tax split, unlike this payee\'s other pay'); }
+      else { const rate = rest > 0 ? tax / rest : -1;
+        if (p && !usualNet && Math.abs(rest - p.gross) < 0.005) add('paycheck', 'Pay to check', o, a, 'the usual gross for another net: a bonus not adjusted?');
+        else if (!(rate >= 0 && rate <= 0.6)) add('paycheck', 'Pay to check', o, a, (rate < 0 ? 'the tax is negative' : 'the tax is ' + Math.round(rate*100) + '% of the gross') + ' (gross ' + money(rest, a.currency) + ')'); }
+    }
+    if (o.amount < 0 && isMortTag(o.tag)) {
+      const prin = -sp.filter((x)=>typeOf(x.tag)==='Savings').reduce((t,x)=>t+x.amount, 0), m = mortPlan(o.amount, o.date);
+      if (!m) add('mortinfo', 'Mortgage payment with no schedule', o, a, hasMort ? 'no Property account\'s payment is this amount on this day' : 'no Property account has a mortgage');
+      else if (!sp.some((x)=>typeOf(x.tag)==='Savings')) add('mortsplit', 'Mortgage payment not split', o, a, 'principal ' + money(num(m.principal), a.currency) + ' by the ' + m.account + ' schedule');
+      else if (Math.abs(prin - num(m.principal)) > 1) add('mortcheck', 'Principal unlike the schedule', o, a, money(prin, a.currency) + ', the schedule says ' + money(num(m.principal), a.currency));
+    }
+  }
   /* accounts */
   for (const a of store.accounts) if (!a.owners.length) add('noowner', 'Account with no owner', null, a, a.key);
   out.sort((x,y)=>y.items.length-x.items.length);
@@ -2439,9 +2467,9 @@ function computeWarnings(){
 /* Which fixes fit which kind. */
 const WARN_FIXES = {
   unknown:['tag','file','ok'], notag:['suggest','tag','ok'], inconsistent:['usual','tag','ok'], dup:['delete','ok'],
-  transfer:['ok','tag','delete'], creditspend:['ok','tag','delete'], debitincome:['ok','tag','delete'], future:['ok','delete'], noowner:['owner'],
+  transfer:['ok','tag','delete'], nogross:['usualgross','ok'], paycheck:['ok'], mortsplit:['schedule','ok'], mortcheck:['schedule','ok'], mortinfo:['ok'], creditspend:['ok','tag','delete'], debitincome:['ok','tag','delete'], future:['ok','delete'], noowner:['owner'],
 };
-const FIX_LABEL = { tag:'Tag', file:'File', ok:'Mark correct', usual:'Use usual', delete:'Delete', owner:'Owner' , suggest:'Use suggestion' };
+const FIX_LABEL = { tag:'Tag', file:'File', ok:'Mark correct', usual:'Use usual', delete:'Delete', owner:'Owner' , suggest:'Use suggestion', usualgross:'Use usual gross', schedule:'Use schedule' };
 const WARN_ABOUT = [
   ['Tag in no category', 'The operation carries a tag no category claims, so it counts nowhere.'],
   ['No tag', 'The operation has no tag at all.'],
@@ -2452,6 +2480,11 @@ const WARN_ABOUT = [
   ['Debit in an income category', 'Money out, under an Income tag.'],
   ['Dated in the future', 'The date is after today.'],
   ['Account with no owner', 'An account nobody owns - imported ones start this way.'],
+  ['Pay with no gross', 'Pay from a payer Tally knows (or whose other pay is split) with no tax split: the gross is missing. Use usual gross fills it when the net is the usual one; a bonus needs its gross typed.'],
+  ['Pay to check', 'Pay whose split looks off: the usual gross kept for another net (a bonus not adjusted), or a tax that is negative or more than 60% of the gross.'],
+  ['Mortgage payment not split', 'A payment on a mortgage tag with no principal on a Savings tag. Use schedule splits it by the Property account\'s schedule.'],
+  ['Principal unlike the schedule', 'The principal split is more than 1 away from what the schedule says for that payment: the split, or the mortgage details, may be wrong.'],
+  ['Mortgage payment with no schedule', 'A payment on a mortgage tag that no Property account explains: no mortgage entered, or its amount, rate, length or start does not give this payment.'],
 ];
 function warnAboutSheet(){
   return `
@@ -4623,7 +4656,7 @@ function mortPlan(amount, date){
   if (!(amount < 0)) return null;
   const DAY = 864e5, late = new Date(Date.parse(date) + 5*DAY).toISOString().slice(0,10);
   for (const a of store.accounts) { const m = isProp(a) && a.mortgage; if (!m || propSoldBy(a, date)) continue;
-    const s = mortgageAt(m, late, true); if (!s || !s.months) continue;
+    const s = mortgageAt(m, late, true); if (!s || !s.months || date > s.end) continue;
     const r = (+m.rate||0)/1200, k = s.months - 1, P = r ? m.principal*r/(1-Math.pow(1+r,-Math.round(m.years*12))) : m.principal/Math.round(m.years*12);
     const before = r ? m.principal*Math.pow(1+r,k) - P*(Math.pow(1+r,k)-1)/r : m.principal - P*k, interest = before * r;
     for (const f of [1, propShare(a)]) { const due = P * f;
@@ -7153,6 +7186,10 @@ function wire(){
         store.ops[a.key] = opsOf(a.key).filter((x)=>!gone.includes(x.id)); touched.add(a.key); }
       else if (fix==='usual' && o) { const u = usualTag(o.name); if (u && u!==o.tag) { o.tag=u; o.splits=o.splits.filter((sp)=>sp.tag!==u); touched.add(a.key); } }
       /* No tag: the payee's first known tag, where it has one */
+      /* Pay with no gross: the payer's usual gross, when this is the usual net */
+      else if (fix==='usualgross' && o) { const p = payOf(o.name); if (p && Math.abs(o.amount - p.net) < 0.005 && tagType(p.tax)==='Taxes' && !o.splits.some((x)=>tagType(x.tag)==='Taxes') && p.gross > o.amount) { o.splits.push({ tag:p.tax, amount:r2(o.amount - p.gross) }); touched.add(a.key); } }
+      /* a mortgage payment: the principal by the schedule, on the principal tag */
+      else if (fix==='schedule' && o) { const m = mortPlan(o.amount, o.date), pp = m ? num(m.principal) : NaN; if (m && tagType(m.tag)==='Savings' && pp > 0) { o.splits = o.splits.filter((x)=>tagType(x.tag)!=='Savings').concat([{ tag:m.tag, amount:-pp }]); touched.add(a.key); } }
       else if (fix==='suggest' && o) { const kn = nameTags(o.name); if (kn.length && !o.tag) { o.tag=kn[0]; o.splits=o.splits.filter((sp)=>sp.tag!==kn[0]); touched.add(a.key); } }
     }
     /* the same payee elsewhere in the same kind of finding: offer to put those aside too */
