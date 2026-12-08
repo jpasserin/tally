@@ -225,6 +225,10 @@
   .bbox .bktl{left:auto;right:0;min-width:150px}
   .bkday{margin:12px 0 2px}
   .bkpend{font-size:11px;font-weight:700;color:var(--warn);margin-left:6px}
+  .bksplit{margin:4px 0 0 26px;padding:6px 8px;border:1px dashed var(--line);border-radius:8px;display:flex;flex-direction:column;gap:4px}
+  .bksplit input[type=text],.bksplit input:not([type]){min-width:0}
+  .bkl{font-size:11px;color:var(--muted);white-space:nowrap}
+  .bkwarn{font-size:11.5px;color:var(--warn);font-weight:600}
   .bksec{margin:16px 0 2px;font-size:12.5px;font-weight:700;color:var(--warn)}
   .bksec .muted{font-weight:500;font-size:11px}
   .bkfix{align-items:center}
@@ -389,16 +393,16 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=206"></script>
+<script src="backend.js?v=207"></script>
 <script>
-const APP_VERSION="206";
+const APP_VERSION="207";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
    Everything this device remembers, in one localStorage key. */
 const KEY = 'tally-v1';
 function loadStore(){ try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { return {}; } }
-const store = Object.assign({ backend:{ url:'', token:'' }, backendVersion:null, locked:false, categories:[], people:[], accounts:[], ops:{}, budgets:[], dismissed:[], names:[], rates:[], ibond:[], insurance:[], indices:[], sources:[], previsions:[], bills:[], fuel:[], live:null, cur:'USD',
+const store = Object.assign({ backend:{ url:'', token:'' }, backendVersion:null, locked:false, categories:[], people:[], accounts:[], ops:{}, budgets:[], dismissed:[], names:[], rates:[], ibond:[], insurance:[], indices:[], sources:[], previsions:[], bills:[], fuel:[], meter:[], pay:[], principalTag:'', live:null, cur:'USD',
   fxFrom:2013, fxTo:new Date().getFullYear() }, loadStore());
 const save = () => { warnMemo = null; rateMemo = new Map(); seriesMemo = new Map(); try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) { /* private mode */ } };
 
@@ -915,6 +919,8 @@ function configTab(){
     rows: store.categories.map((c)=>row({ Kind:'category', Name:c.name, Type:c.type, Tags:c.tags.join(', ') }))
       .concat(store.people.map((p)=>row({ Kind:'person', Name:p.name, Type:p.type, Date:p.dob||'' })))
       .concat((store.names||[]).map((n)=>row({ Kind:'name', Name:n.name, Tags:n.tags.join(', ') })))
+      .concat((store.pay||[]).map((p)=>row({ Kind:'pay', Name:p.name, Amount:p.gross, Rate:p.net, Tags:p.tax||'' })))
+      .concat(store.principalTag ? [row({ Kind:'principal', Name:store.principalTag })] : [])
       .concat((store.ibond||[]).map((r)=>row({ Kind:'ibond', Name:r.month, Rate:r.inflation, Amount:r.fixed })))
       .concat(closedYear()!=null ? [row({ Kind:'closed', Name:String(closedYear()), Type: store.lockClosed ? 'locked' : 'open' })] : [])
       .concat(store.updatedAt ? [row({ Kind:'updated', Name:store.updatedAt })] : [])
@@ -978,6 +984,37 @@ function readFuel(tab){
   for (const r of (tab && tab.rows) || []) { const date = dayOf(col(r,'Date')), km = +col(r,'Km'), price = num3(col(r,'Price')), amount = num(col(r,'Amount'));
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !(km > 0) || !(price > 0) || !(amount > 0)) continue;
     out.push({ id: String(col(r,'Id')).trim() || uid(), date, km: Math.round(km), price, amount, currency: CURRENCIES.includes(col(r,'Currency')) ? col(r,'Currency') : 'EUR' }); }
+  return out;
+}
+/* The electricity meter (v207), in a tab of its own: rows of four kinds.
+   reading  - a period the provider read: first and last day, kWh, what it cost, the off-peak share
+   forecast - a period the provider expects: first and last day, what it should cost (kWh if given)
+   plan     - the contract: first and last day, the monthly payment and how many there are
+   settle   - what the provider expects to ask (or give back) at the end, on its day */
+const METER_HEADERS = ['Kind','Id','From','To','kWh','Amount','Off-peak','Count','Note'];
+const METER_KINDS = ['reading','forecast','plan','settle'];
+const meter = () => store.meter || (store.meter = []);
+const meterOf = (k) => meter().filter((m)=>m.kind===k).sort((x,y)=>x.to<y.to?-1:x.to>y.to?1:0);
+/* the same row: a plan by its first day, a settlement by its day, the rest by their period */
+const meterKey = (m) => m.kind + '|' + (m.kind==='plan' ? m.from : m.kind==='settle' ? m.to : m.from + '|' + m.to);
+function meterClean(m){
+  const kind = String((m && m.kind) || '').trim().toLowerCase();
+  if (!METER_KINDS.includes(kind)) return null;
+  const from = dayOf(m.from), to = dayOf(m.to), kwh = parseFloat(String(m.kwh==null?'':m.kwh).replace(',', '.')) || 0, amount = num(m.amount) || 0;
+  const offpeak = Math.max(0, Math.min(100, Math.round(+String(m.offpeak==null?'':m.offpeak).replace('%','').replace(',', '.') || 0))), count = Math.round(+m.count || 0);
+  if (!isDay(to) || (kind!=='settle' && (!isDay(from) || from >= to))) return null;
+  if (kind==='reading' && !(kwh > 0)) return null;
+  if (kind==='forecast' && !(amount > 0)) return null;
+  if (kind==='plan' && !(amount > 0 && count > 0)) return null;
+  if (kind==='settle' && !amount) return null;
+  return { kind, from: kind==='settle' ? '' : from, to, kwh: Math.round(kwh*10)/10, amount, offpeak: kind==='reading' ? offpeak : 0, count: kind==='plan' ? count : 0, note: String(m.note||'').trim().slice(0,200) };
+}
+function meterTab(){ return { name:'Meter', headers:METER_HEADERS, rows: meter().slice().sort((x,y)=>METER_KINDS.indexOf(x.kind)-METER_KINDS.indexOf(y.kind) || (x.to<y.to?-1:x.to>y.to?1:0))
+  .map((m)=>[m.kind, m.id, m.from, m.to, m.kwh||'', m.amount||'', m.offpeak||'', m.count||'', m.note||'']) }; }
+function readMeter(tab){
+  const col = tabCol(tab, METER_HEADERS), out = [];
+  for (const r of (tab && tab.rows) || []) { const m = meterClean({ kind:col(r,'Kind'), from:col(r,'From'), to:col(r,'To'), kwh:col(r,'kWh'), amount:col(r,'Amount'), offpeak:col(r,'Off-peak'), count:col(r,'Count'), note:col(r,'Note') });
+    if (m) out.push({ id: String(col(r,'Id')).trim() || uid(), ...m }); }
   return out;
 }
 /* the sheet has the tab already (the old Budgets mirror, a list of operations, had no Color column) */
@@ -1068,7 +1105,7 @@ function readOps(tab){
 const isDay = (v) => v instanceof Date || /^\d{4}-\d{2}-\d{2}/.test(String(v==null?'':v).trim());
 const dayOf = (v) => v instanceof Date ? v.toISOString().slice(0,10) : String(v==null?'':v).trim().slice(0,10);
 function readConfig(tab){
-  const cats=[], people=[], accounts=[], budgets=[], names=[], ibond=[], insurance=[], sources=[], bills=[]; let closed = null, closedLocked = false, updated = '';
+  const cats=[], people=[], accounts=[], budgets=[], names=[], ibond=[], insurance=[], sources=[], bills=[], pay=[]; let principal = ''; let closed = null, closedLocked = false, updated = '';
   const heads = ((tab && tab.headers) || CONFIG_HEADERS).map((h)=>String(h).trim());
   const col = (r, h) => { const i = heads.indexOf(h); return i<0 ? '' : String(r[i]==null?'':r[i]).trim(); };
   for (const r of (tab && tab.rows) || []) {
@@ -1077,6 +1114,8 @@ function readConfig(tab){
     if (kind==='category') cats.push({ name, type: TYPES.some(([k])=>k===type)?type:'Misc', tags: withName(name, splitTags(col(r,'Tags'))) });
     if (kind==='person') people.push({ name, type: PEOPLE_TYPES.includes(type)?type:'Parent', ...(isDay(col(r,'Date')) ? { dob: dayOf(col(r,'Date')) } : {}) });
     if (kind==='name') names.push({ name, tags: splitTags(col(r,'Tags')) });
+    if (kind==='pay' && num(col(r,'Amount')) > 0 && num(col(r,'Rate')) > 0) pay.push({ name, gross: num(col(r,'Amount')), net: num(col(r,'Rate')), tax: col(r,'Tags') });
+    if (kind==='principal') principal = name;
     if (kind==='ibond' && /^\d{4}-\d{2}/.test(name)) ibond.push({ month: name.slice(0,7), inflation: +col(r,'Rate')||0, fixed: +col(r,'Amount')||0 });
     if (kind==='closed' && /^\d{4}$/.test(name)) { closed = +name; closedLocked = type==='locked'; }
     if (kind==='updated' && /^\d{4}-\d{2}-\d{2}$/.test(name)) updated = name;
@@ -1102,7 +1141,7 @@ function readConfig(tab){
       amount: col(r,'Amount')!=='' && isFinite(num(col(r,'Amount'))) ? num(col(r,'Amount')) : null,
       created: /^\d{4}-\d{2}-\d{2}/.test(d) ? d.slice(0,10) : TODAY(), closed: col(r,'Closed')==='yes' }); }
   }
-  return { categories:cats, people, accounts, budgets, names, ibond, insurance, sources, bills, closed, closedLocked, updated };
+  return { categories:cats, people, accounts, budgets, names, ibond, insurance, sources, bills, pay, principal, closed, closedLocked, updated };
 }
 /* A tally-import file (xlsx2tally.py): accounts and their operations.
    Accounts already here are kept as they are; operations merge by id, so
@@ -1110,12 +1149,12 @@ function readConfig(tab){
 /* What a file holds, before anything is touched: each account, its
    operation count, and whether it is already here. */
 function previewImport(j){
-  if (!j || j.kind!=='tally-import' || (!Array.isArray(j.accounts) && !Array.isArray(j.names) && !Array.isArray(j.retire) && !Array.isArray(j.ibond) && !Array.isArray(j.indices) && !Array.isArray(j.sources) && !Array.isArray(j.budgets) && !Array.isArray(j.bills) && !Array.isArray(j.fuel))) throw new Error('Not a Tally import file.');
+  if (!j || j.kind!=='tally-import' || (!Array.isArray(j.accounts) && !Array.isArray(j.names) && !Array.isArray(j.retire) && !Array.isArray(j.ibond) && !Array.isArray(j.indices) && !Array.isArray(j.sources) && !Array.isArray(j.budgets) && !Array.isArray(j.bills) && !Array.isArray(j.fuel) && !Array.isArray(j.meter))) throw new Error('Not a Tally import file.');
   return (j.accounts||[]).filter((a)=>a.key).map((a)=>({ key:a.key, currency:a.currency, n:((j.ops&&j.ops[a.key])||[]).length,
     exists: store.accounts.some((x)=>same(x.key, a.key)) }));
 }
 function importFile(j, mode){
-  if (!j || j.kind!=='tally-import' || (!Array.isArray(j.accounts) && !Array.isArray(j.names) && !Array.isArray(j.retire) && !Array.isArray(j.ibond) && !Array.isArray(j.indices) && !Array.isArray(j.sources) && !Array.isArray(j.budgets) && !Array.isArray(j.bills) && !Array.isArray(j.fuel))) throw new Error('Not a Tally import file.');
+  if (!j || j.kind!=='tally-import' || (!Array.isArray(j.accounts) && !Array.isArray(j.names) && !Array.isArray(j.retire) && !Array.isArray(j.ibond) && !Array.isArray(j.indices) && !Array.isArray(j.sources) && !Array.isArray(j.budgets) && !Array.isArray(j.bills) && !Array.isArray(j.fuel) && !Array.isArray(j.meter))) throw new Error('Not a Tally import file.');
   if (j.needs && +j.needs > +APP_VERSION) throw new Error('This file needs Tally v' + j.needs + '; this is v' + APP_VERSION + '. Reload to update, then import again.');
   if (+j.year && isClosedYear(+j.year)) throw new Error(j.year + ' is closed: nothing imported.');
   j.accounts = Array.isArray(j.accounts) ? j.accounts : [];
@@ -1145,6 +1184,10 @@ function importFile(j, mode){
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !(km > 0) || !(price > 0) || !(amount > 0)) continue;
     const clean = { date, km, price, amount, currency: CURRENCIES.includes(f.currency) ? f.currency : 'EUR' };
     const have = fuel().find((x)=>x.date===date && x.km===km); if (have) Object.assign(have, clean); else fuel().push({ id: uid(), ...clean }); fills++; touched.add('Fuel'); }
+  /* meter rows: one of the same kind and period is the same one, the file's figures winning */
+  let meters = 0;
+  for (const x of (Array.isArray(j.meter) ? j.meter : [])) { const m = meterClean(x); if (!m) continue;
+    const have = meter().find((y)=>meterKey(y)===meterKey(m)); if (have) Object.assign(have, m); else meter().push({ id: uid(), ...m }); meters++; touched.add('Meter'); }
   let srcs = 0;
   for (const k of (Array.isArray(j.dropSources) ? j.dropSources : [])) { const before = (store.sources||[]).length; store.sources = (store.sources||[]).filter((y)=>y.key!==String(k).trim().toUpperCase()); if (store.sources.length !== before) { srcs++; touched.add('Sources'); } }
   for (const x of (Array.isArray(j.sources) ? j.sources : [])) { if (!x || !x.key) continue;
@@ -1261,7 +1304,7 @@ function importFile(j, mode){
   for (const id of (Array.isArray(j.retire) ? j.retire : [])) for (const acc of store.accounts) { const list = opsOf(acc.key), i = list.findIndex((o)=>o.id===String(id));
     if (i>=0) { list.splice(i, 1); touched.add(acc.key); } }
   if (ops) touchUpdated();
-  return { accounts, ops, adjusted, names, rates, levels, srcs, buds, bills, fills, removed, reset, touched:[...touched] };
+  return { accounts, ops, adjusted, names, rates, levels, srcs, buds, bills, fills, meters, removed, reset, touched:[...touched] };
 }
 /* The books' openings against what the app holds: the oldest book sets the
    account's opening; every later book gets an adjustment where it opens at
@@ -1357,9 +1400,9 @@ async function pushNow(everything){
     catch (e) { state.sync={ msg:e.message + ' · nothing written', bad:true }; render(); return; }
   }
   const lists = { Budgets:store.budgets, Bills:store.bills, Sources:store.sources, Insurance:store.insurance };
-  const names = everything ? ['Config','Dismissed'].concat(Object.keys(lists).filter((n)=>(lists[n]||[]).length || dirty().includes(n))).concat((store.indices||[]).length ? ['Indices'] : []).concat((store.previsions||[]).length ? ['Prevision'] : []).concat((store.fuel||[]).length ? ['Fuel'] : []).concat(store.accounts.map((a)=>a.key)) : dirty().slice();
+  const names = everything ? ['Config','Dismissed'].concat(Object.keys(lists).filter((n)=>(lists[n]||[]).length || dirty().includes(n))).concat((store.indices||[]).length ? ['Indices'] : []).concat((store.previsions||[]).length ? ['Prevision'] : []).concat((store.fuel||[]).length ? ['Fuel'] : []).concat((store.meter||[]).length ? ['Meter'] : []).concat(store.accounts.map((a)=>a.key)) : dirty().slice();
   if (!names.length) { state.sync={ msg:'Nothing to send.' }; render(); return; }
-  const tabs = names.map((n)=> n==='Config' ? configTab() : n==='Dismissed' ? dismissedTab() : n==='Indices' ? indicesTab() : n==='Prevision' ? previsionTab() : n==='Budgets' ? budgetsTab() : n==='Bills' ? billsTab() : n==='Sources' ? sourcesTab() : n==='Insurance' ? insuranceTab() : n==='Fuel' ? fuelTab() : (store.accounts.find((a)=>a.key===n) ? opsTab(store.accounts.find((a)=>a.key===n)) : null)).filter(Boolean);
+  const tabs = names.map((n)=> n==='Config' ? configTab() : n==='Dismissed' ? dismissedTab() : n==='Indices' ? indicesTab() : n==='Prevision' ? previsionTab() : n==='Budgets' ? budgetsTab() : n==='Bills' ? billsTab() : n==='Sources' ? sourcesTab() : n==='Insurance' ? insuranceTab() : n==='Fuel' ? fuelTab() : n==='Meter' ? meterTab() : (store.accounts.find((a)=>a.key===n) ? opsTab(store.accounts.find((a)=>a.key===n)) : null)).filter(Boolean);
   /* The Budgets mirror rides along whenever anything it reflects changed. */
   if (store.budgets.length || names.some((n)=>n!=='Config')) tabs.push(budgetOpsTab());
   state.sync={ msg:'Syncing…' }; render();
@@ -1471,7 +1514,7 @@ async function pullNow(keep, keepMissing){
   const before = { budgets:store.budgets||[], bills:store.bills||[], sources:store.sources||[], insurance:store.insurance||[] };
   let got = null;
   if (!keep.includes('Config')) { got = readConfig(tab('Config'));
-    store.categories=got.categories; store.people=got.people; store.accounts=got.accounts; store.budgets=got.budgets; store.names=got.names||[]; store.ibond=got.ibond||[]; store.insurance=got.insurance||[]; store.bills=got.bills||[]; store.closedYear=got.closed||null; store.lockClosed=!!got.closedLocked; if (got.updated) store.updatedAt = got.updated; store.sources=got.sources||[];
+    store.categories=got.categories; store.people=got.people; store.accounts=got.accounts; store.budgets=got.budgets; store.names=got.names||[]; store.pay=got.pay||[]; store.principalTag=got.principal||''; store.ibond=got.ibond||[]; store.insurance=got.insurance||[]; store.bills=got.bills||[]; store.closedYear=got.closed||null; store.lockClosed=!!got.closedLocked; if (got.updated) store.updatedAt = got.updated; store.sources=got.sources||[];
     /* Sync's read: an account this device holds that the sheet's Config does not list stays, with its operations, and
        goes back up - a Config sent from a device that never had it must not take it away here too */
     if (keepMissing) { let back = 0;
@@ -1495,6 +1538,7 @@ async function pullNow(keep, keepMissing){
   if (tab('Prevision') && !keep.includes('Prevision')) store.previsions = readPrevision(tab('Prevision'));
   /* fill-ups: the sheet's, unless this device's wait to go up; Sync against a sheet with no Fuel tab sends this device's */
   if (!keep.includes('Fuel')) { if (tab('Fuel')) store.fuel = readFuel(tab('Fuel')); else if (keepMissing && (store.fuel||[]).length && !store.locked) { markDirty('Fuel'); pushSoon(); } }
+  if (!keep.includes('Meter')) { if (tab('Meter')) store.meter = readMeter(tab('Meter')); else if (keepMissing && (store.meter||[]).length && !store.locked) { markDirty('Meter'); pushSoon(); } }
   store.backendVersion=j.backend; store.syncedAt=new Date().toISOString(); save();
   /* what the script fetched since: taken in, and sent on to the record tabs */
   const took = absorbLive(readLive(tab('Live')));
@@ -2814,7 +2858,7 @@ const BILL_COLOR = '#3b82f6';
 const blSeries = (b) => [{ key:'v', label:b.name, color:BILL_COLOR, money:true }];
 function tabBills(){
   const p = state.page;
-  const widget = p && p.kind==='bill' ? billSheet(p) : p && p.kind==='fuel' ? fuelSheet(p) : p && p.kind==='op' ? opSheet(p, opAcct()) : '';
+  const widget = p && p.kind==='bill' ? billSheet(p) : p && p.kind==='fuel' ? fuelSheet(p) : p && p.kind==='meter' ? meterSheet(p) : p && p.kind==='op' ? opSheet(p, opAcct()) : '';
   const cur = state.bill && billOf(state.bill);
   if (cur) return widget + billPage(cur);
   state.bill = null;
@@ -2950,6 +2994,79 @@ function fuelSheet(p){
     </div>
   </div>`;
 }
+/* ----------------------------------------------------------------- meter --
+   On the power bill's page (a bill named Power or tagged Electricity): the
+   periods read, the provider's forecast for the rest of the contract, and
+   what the monthly payment leaves at the end. Expected = what was read, then
+   the forecast for the periods after the last reading. */
+const isPowerBill = (b) => /power|electric/i.test(b.name + ' ' + (b.tags||[]).join(' '));
+const dayN = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
+const midMonth = (from, to) => new Date((Date.parse(from) + Date.parse(to)) / 2).toISOString().slice(0,7);
+function meterPlan(){ const ps = meterOf('plan'), t = TODAY(); return ps.filter((p)=>p.from<=t).slice(-1)[0] || ps[0] || null; }
+function meterView(){
+  const plan = meterPlan(), inPlan = (m) => !plan || (m.to > plan.from && m.to <= plan.to);
+  const reads = meterOf('reading').map((m)=>{ const days = dayN(m.from, m.to); return { m, days, perDay: days > 0 ? m.kwh / days : 0, price: m.amount > 0 ? m.amount / m.kwh : 0 }; });
+  const rp = reads.filter((r)=>inPlan(r.m)), lastTo = rp.length ? rp[rp.length-1].m.to : '';
+  const fc = meterOf('forecast').filter(inPlan).filter((f)=>f.to > lastTo);
+  const bars = rp.map((r)=>({ m: midMonth(r.m.from, r.m.to), actual: r.m.amount, fc: 0 })).concat(fc.map((f)=>({ m: midMonth(f.from, f.to), actual: 0, fc: f.amount })));
+  const used = r2(rp.reduce((t,r)=>t + r.m.amount, 0)), usedKwh = Math.round(rp.reduce((t,r)=>t + r.m.kwh, 0)), rest = r2(fc.reduce((t,f)=>t + f.amount, 0)), expected = r2(used + rest);
+  const settle = meterOf('settle').filter((s)=>!plan || (s.to >= plan.from)).slice(-1)[0] || null;
+  const paid = plan ? r2(plan.amount * plan.count) : 0;
+  return { plan, reads, last: reads[reads.length-1] || null, bars, used, usedKwh, rest, expected, settle, paid, balance: r2(expected - paid), even: plan && plan.count > 0 ? r2(expected / plan.count) : 0, nfc: fc.length };
+}
+const kwhPrice = (v) => '€' + v.toFixed(3);
+function meterCards(){
+  const v = meterView(), L = v.last, row = (k, val) => `<div class="row"><span class="k">${k}</span><span class="v">${val}</span></div>`;
+  const head = `<h2><span style="text-transform:none;letter-spacing:0;font-size:14px;color:var(--txt)"><b>Meter</b></span>
+      <span>${v.plan ? '' : `<button class="gbtn ghost" data-meternew="plan"${LK()}>Contract</button>`}<button class="gbtn" data-meternew="reading"${LK()}>+</button></span></h2>`;
+  if (!L && !v.plan) return `<div class="card">${head}<div class="hint" style="margin-top:0">+ adds a meter reading: the period, its kWh and what it cost. Contract adds the monthly payment.</div></div>`;
+  const rows = v.reads.slice().reverse();
+  return `
+  <div class="card">${head}
+    ${L ? `<div class="hero">${L.perDay.toFixed(1)} <span style="font-size:15px;font-weight:600">kWh a day</span></div>
+    <div class="herosub">${esc(dShort(L.m.from))} – ${esc(dShort(L.m.to))}${L.price ? ' · ' + kwhPrice(L.price) + ' a kWh' : ''}${L.m.offpeak ? ' · ' + L.m.offpeak + '% off-peak' : ''}</div>` : ''}
+    ${v.bars.length ? `<div style="margin-top:10px">${columns({ labels: v.bars.map((b)=>MON[+b.m.slice(5,7)-1]), series:[{ values:v.bars.map((b)=>b.actual), color:BILL_COLOR }, { values:v.bars.map((b)=>b.fc), color:'#64748b' }] })}</div>
+    <div class="hint" style="margin:2px 0 0"><span class="dot" style="background:${BILL_COLOR}"></span> read · <span class="dot" style="background:#64748b"></span> the provider's forecast${v.plan ? ' · the payment is ' + money(v.plan.amount, 'EUR') + ' a month' : ''}</div>` : ''}
+  </div>
+  ${v.plan ? `<div class="card">
+    <h2>Contract <button class="gbtn ghost" data-meteredit="${esc(v.plan.id)}"${LK()}>Edit</button></h2>
+    <div class="rows">
+      ${row('Period', esc(dLabel(v.plan.from)) + ' – ' + esc(dLabel(v.plan.to)))}
+      ${row('Payments', v.plan.count + ' × ' + money(v.plan.amount, 'EUR') + ' = <b>' + money(v.paid, 'EUR') + '</b>')}
+      ${row('Read so far', money(v.used, 'EUR') + ' · ' + kmFmt(v.usedKwh) + ' kWh')}
+      ${row('Forecast for the rest', v.nfc ? money(v.rest, 'EUR') + ' · ' + v.nfc + ' period' + (v.nfc===1?'':'s') : '—')}
+      ${row('Expected for the contract', '<b>' + money(v.expected, 'EUR') + '</b>')}
+      ${row('At the end', v.balance > 0 ? '<b style="color:var(--neg,#f87171)">' + money(v.balance, 'EUR') + ' to pay</b>' : v.balance < 0 ? '<b style="color:var(--pos,#4ade80)">' + money(-v.balance, 'EUR') + ' back</b>' : 'even')}
+      ${v.settle ? row('The provider says', money(Math.abs(v.settle.amount), 'EUR') + (v.settle.amount > 0 ? ' to pay' : ' back') + ' · ' + esc(dLabel(v.settle.to))) : ''}
+      ${row('Even payment', '<b>' + money(v.even, 'EUR') + '</b> a month')}
+    </div>
+    <div class="hint" style="margin:4px 0 0">Expected: what was read, then the provider's forecast for the periods after the last reading. Even payment: that over the ${v.plan.count} payments.</div>
+  </div>` : ''}
+  ${rows.length ? `<div class="card">
+    <h2>Readings <span class="muted" style="text-transform:none;letter-spacing:0">${rows.length}</span></h2>
+    <div style="overflow-x:auto"><table class="fx">
+      <thead><tr><th>Period</th><th>kWh</th><th>A day</th><th>Cost</th><th>A kWh</th><th>Off-peak</th></tr></thead>
+      <tbody>${rows.map((r)=>`<tr class="tap" data-meteredit="${esc(r.m.id)}"><td>${esc(dShort(r.m.from))} – ${esc(dShort(r.m.to))}<div class="muted" style="font-size:11px">${r.days} days</div></td><td>${kmFmt(r.m.kwh)}</td><td><b>${r.perDay.toFixed(1)}</b></td><td>${r.m.amount ? money(r.m.amount, 'EUR') : '—'}</td><td>${r.price ? kwhPrice(r.price) : '—'}</td><td>${r.m.offpeak ? r.m.offpeak + '%' : '—'}</td></tr>`).join('')}</tbody>
+    </table></div>
+  </div>` : ''}`;
+}
+const ME_FIELDS = [['meFrom','from'], ['meTo','to'], ['meKwh','kwh'], ['meAmt','amount'], ['meOff','offpeak'], ['meCount','count']];
+const meterDirty = (p) => ME_FIELDS.some(([,k])=>String(p[k]||'')!==String(p.was[k]||''));
+function meterSheet(p){
+  const isNew = !p.id, plan = p.mkind==='plan', fld = (id, k, label, ph, type) => `<div class="field" style="flex:1"><label>${label}</label><input id="${id}" ${type ? 'type="date"' : 'inputmode="decimal"'} value="${esc(p[k]||'')}" placeholder="${ph}"></div>`;
+  return `
+  <div class="sheetwrap">
+    <div class="scrim" data-meterclose="1"></div>
+    <div class="sheet${p.fresh?' enter':''}">
+      <h3>${plan ? 'Contract' : isNew ? 'New reading' : 'Reading of ' + esc(dShort(p.was.from)) + ' – ' + esc(dShort(p.was.to))}</h3>
+      <div class="btnrow">${fld('meFrom','from', plan ? 'Starts' : 'From', '', 1)}${fld('meTo','to', plan ? 'Ends' : 'To', '', 1)}</div>
+      ${plan ? `<div class="btnrow">${fld('meAmt','amount','Monthly payment (€)','220')}${fld('meCount','count','Payments','11')}</div>`
+        : `<div class="btnrow">${fld('meKwh','kwh','kWh','1240')}${fld('meAmt','amount','Cost (€)','303.06')}${fld('meOff','offpeak','Off-peak %','28')}</div>`}
+      ${isNew?'':`<button class="btn danger ${p.delArm?'arm':''}" style="width:100%" data-meterdelete="${esc(p.id)}">${p.delArm?'Delete?':'Delete'}</button>`}
+      <div class="foot"><button class="btn close ${p.closeArm?'arm':''}" data-meterclose="1">${p.closeArm?'Close?':'Close'}</button><button class="btn primary" data-metersave="1">Save</button></div>
+    </div>
+  </div>`;
+}
 function billPage(b){
   const Y = theYear(), hist = state.blView==='history';
   const months = MON.map((m,i)=>Y+'-'+String(i+1).padStart(2,'0'));
@@ -2967,6 +3084,7 @@ function billPage(b){
     <div class="hero">${money(billAvg12(b), store.cur)}</div>
     <div class="herosub">a month, last 12 months · ${esc((b.tags||[]).join(', '))}</div>
   </div>
+  ${isPowerBill(b) ? meterCards() : ''}
   <div class="card">
     <h2>By month${chips}</h2>
     ${hist ? (pts.length > 1 ? rangeChart('bl', pts, blSeries(b), state.blLo, state.blHi) : '<div class="hint" style="margin-top:0">Nothing yet.</div>')
@@ -4475,6 +4593,47 @@ const sameMerchant = (x, y) => { const b = merchantWords(y); for (const w of mer
    CHANGED its amount; else it is GONE - offered for taking out, unticked.
    Rows under a day after the file was printed are PENDING: the bank's balance
    does not count them yet. */
+/* ---- pay and mortgage, split as they come from the bank (v207) ----
+   A pay slip lands as its net; the year needs the gross and the tax withheld.
+   A payer is remembered with its usual gross and net (Config rows of kind
+   pay): the same net again is the same gross; another net - a bonus, a raise
+   - is flagged and its gross guessed in proportion, to be put right. The
+   gross sits on the income tag, the tax is a split on a Taxes tag: together
+   they are the net. A mortgage payment is split by the Property account's
+   schedule: the principal repaid on a Savings tag, the interest (and any
+   insurance on top) the true cost, on the row's own tag. */
+const payOf = (name) => (store.pay||[]).find((x)=>same(x.name, name)) || null;
+const tagType = (t) => { const c = t ? catOfTag(t) : null; return c ? c.type : ''; };
+const firstTagOf = (type, re) => { const all = store.categories.filter((c)=>c.type===type).flatMap((c)=>c.tags); return all.find((t)=>re.test(t)) || all[0] || ''; };
+function taxTagFor(name){
+  const p = payOf(name); if (p && p.tax && tagType(p.tax)==='Taxes') return p.tax;
+  for (const a of store.accounts) for (const o of opsOf(a.key)) if (same(o.name, name)) { const sp = (o.splits||[]).find((x)=>tagType(x.tag)==='Taxes'); if (sp) return sp.tag; }
+  return firstTagOf('Taxes', /income|withh|imp[oô]t|federal/i);
+}
+/* a row of pay: the gross to show and whether this net is the usual one */
+function payPlan(name, tag, amount){
+  if (!(amount > 0)) return null;
+  const p = payOf(name); if (!p && tagType(tag)!=='Income') return null;
+  const usual = !p || Math.abs(amount - p.net) < 0.005;
+  const gross = p ? (usual ? p.gross : r2(p.gross * amount / p.net)) : '';
+  return { gross: String(gross), tax: taxTagFor(name), usual, keep: usual, was: p ? p.net : null };
+}
+/* a mortgage payment: the Property account whose payment (all of it, or your share) the amount is, up to 15% more for insurance */
+function mortPlan(amount, date){
+  if (!(amount < 0)) return null;
+  const DAY = 864e5, late = new Date(Date.parse(date) + 5*DAY).toISOString().slice(0,10);
+  for (const a of store.accounts) { const m = isProp(a) && a.mortgage; if (!m || propSoldBy(a, date)) continue;
+    const s = mortgageAt(m, late, true); if (!s || !s.months) continue;
+    const r = (+m.rate||0)/1200, k = s.months - 1, P = r ? m.principal*r/(1-Math.pow(1+r,-Math.round(m.years*12))) : m.principal/Math.round(m.years*12);
+    const before = r ? m.principal*Math.pow(1+r,k) - P*(Math.pow(1+r,k)-1)/r : m.principal - P*k, interest = before * r;
+    for (const f of [1, propShare(a)]) { const due = P * f;
+      if (-amount >= due*0.99 - 0.01 && -amount <= due*1.15 + 0.01) {
+        const principal = r2(Math.min(-amount, (P - interest) * f));
+        const ptag = store.principalTag && tagType(store.principalTag)==='Savings' ? store.principalTag : firstTagOf('Savings', /principal|mortgage|house|home|property|immo|pr[eê]t/i);
+        return { account:a.key, principal: String(principal), tag: ptag, n: s.months, of: s.of }; } } }
+  return null;
+}
+const mortTagGuess = (tag) => /mortgage|pr[eê]t|loan|cr[eé]dit/i.test(tag||'') ? tag : (allTags().find((t)=>/mortgage/i.test(t.tag)) || {}).tag || tag;
 function bankPlan(a, parsed){
   const used = new Set(), list = opsOf(a.key), asOf = (parsed.bank && parsed.bank.asOf) || '';
   const same$ = (o, r) => isFinite(o.amount) && o.amount!==null && Math.abs((o.amount||0) - r.amount) <= 0.005;
@@ -4485,7 +4644,8 @@ function bankPlan(a, parsed){
   for (const r of sorted) { const cd = cardDay(r.detail); if (cd) { const o = pick(r, (o)=>cardDay(o.note)===cd, 14); if (o) have.set(r, o); } }
   for (const r of sorted) if (!have.has(r)) { const cd = cardDay(r.detail); const o = pick(r, (o)=>{ const oc = cardDay(o.note); return !cd || !oc || oc===cd; }, 3); if (o) have.set(r, o); }
   const rows = sorted.map((r)=>{ const o = have.get(r) || null, name = bankName(r), tag = o ? '' : bankTag(a, name);
-    return { ...r, have:o, name, tag, note: r.detail.slice(0, 160), note0: r.detail.slice(0, 160), name0:name, tag0:tag, pending: !!asOf && r.date > asOf }; });
+    const pay = o ? null : payPlan(name, tag, r.amount), mort = o || pay ? null : mortPlan(r.amount, r.date), t = mort ? mortTagGuess(tag) : tag;
+    return { ...r, have:o, name, tag:t, note: r.detail.slice(0, 160), note0: r.detail.slice(0, 160), name0:name, tag0:t, pending: !!asOf && r.date > asOf, ...(pay ? { pay } : {}), ...(mort ? { mort } : {}) }; });
   /* only what came from the bank moves - its wording names the card day, or is the bank's own; a row typed by hand keeps its day */
   const fromBank = (o, r) => (cardDay(o.note) && cardDay(o.note)===cardDay(r.detail)) || (!!o.note && o.note===r.detail.slice(0, 160));
   const moves = rows.filter((r)=>r.have && fromBank(r.have, r) && (r.have.date!==r.date || (pendingWording(r.have.note) && !pendingWording(r.detail)))).map((r)=>({ o:r.have, r, on:true }));
@@ -4624,6 +4784,8 @@ function copySheet(p, a){
     </div>
   </div>`;
 }
+const payTaxText = (r, a) => { const g = num(r.pay.gross); return isFinite(g) && g > 0 ? money(r2(r.amount - g), a.currency) : '—'; };
+const mortIntText = (r, a) => { const p = num(r.mort.principal); return isFinite(p) && p >= 0 ? money(r2(r.amount + p), a.currency) : '—'; };
 function bankSheet(p, a){
   const pl = p.plan, n = pl.news.filter((r)=>r.on!==false).length;
   /* a row unticked is left out: of the count, of the balance after */
@@ -4660,6 +4822,19 @@ function bankSheet(p, a){
       <div class="bkop${r.on===false?' off':''}">
         <div class="bkn"><span class="ck bkon ${r.on===false?'':'on'}" data-bkon="${i}">${r.on===false?'':'✓'}</span><input id="bkName${i}" type="text" value="${esc(r.name)}"><div class="bkt">${tagBox('bkTag'+i, r.tag)}</div></div>
         <div class="bkdesc"><textarea id="bkNote${i}" rows="${Math.min(4, Math.max(1, Math.ceil(String(r.note||'').length / 45)))}" aria-label="Description">${esc(r.note||'')}</textarea><span class="bkamt" style="color:var(--${r.amount<0?'bad':'good'})">${money(r.amount, a.currency)}</span></div>
+        ${r.pay ? `<div class="bksplit">
+          ${r.pay.usual ? '' : `<div class="bkwarn">Not the usual net (${money(r.pay.was, a.currency)}): a bonus? Check the gross.</div>`}
+          <div class="bkn" style="align-items:center"><span class="bkl">Gross</span><input id="bkGross${i}" inputmode="decimal" value="${esc(r.pay.gross)}" placeholder="from the pay slip" style="flex:1;text-align:right">
+            <span class="bkl">Tax</span><b class="bkamt" id="bkTaxAmt${i}" style="color:var(--bad)">${payTaxText(r, a)}</b></div>
+          <div class="bkn" style="align-items:center"><span class="bkl">Tax tag</span><div class="bkt">${tagBox('bkTax'+i, r.pay.tax)}</div>
+            <label class="switch mini" style="margin:0;justify-content:flex-start;gap:6px"><input type="checkbox" id="bkUsual${i}"${r.pay.keep?' checked':''}><span class="track"></span><span>Usual pay</span></label></div>
+        </div>` : ''}
+        ${r.mort ? `<div class="bksplit">
+          <div class="bkn" style="align-items:center"><span class="bkl">Principal</span><input id="bkPrin${i}" inputmode="decimal" value="${esc(r.mort.principal)}" style="flex:1;text-align:right">
+            <span class="bkl">Interest</span><b class="bkamt" id="bkIntAmt${i}" style="color:var(--bad)">${mortIntText(r, a)}</b></div>
+          <div class="bkn" style="align-items:center"><span class="bkl">Principal tag</span><div class="bkt">${tagBox('bkPrinTag'+i, r.mort.tag)}</div></div>
+          <div class="hint" style="margin:2px 0 0">${esc(r.mort.account)} · payment ${r.mort.n} of ${r.mort.of}, from the schedule. The interest stays on the row's tag.</div>
+        </div>` : ''}
         <div class="bkn bkmore" style="margin-top:4px;align-items:center;padding-left:26px"><div style="flex:3;display:flex;min-width:0">${budgetBox('bkBud'+i, r.budget||'')}</div>
           <div class="bkt" style="align-items:center">${r.tag0 ? '' : `<label class="switch mini" style="margin:0;justify-content:flex-start;gap:6px"><input type="checkbox" id="bkRule${i}"${r.rule?' checked':''}><span class="track"></span><span>Make rule</span></label>`}</div></div>
       </div>`; }).join('')}`).join('') : `<div class="hint">Nothing new.</div>`}
@@ -4680,6 +4855,9 @@ function readBank(){
   p.plan.news.forEach((r,i)=>{ const nm = document.getElementById('bkName'+i), tg = document.getElementById('bkTag'+i), bd = document.getElementById('bkBud'+i), rl = document.getElementById('bkRule'+i), nt = document.getElementById('bkNote'+i);
     if (nm) r.name = nm.value; if (nt) r.note = nt.value.replace(/\s+/g, ' ').trim(); if (tg) { const t = tagResolve(tg.value); r.tag = t==null ? tg.value.trim() : t; r.badTag = t==null; }
     if (bd) r.budget = bd.value || ''; if (rl) r.rule = !!rl.checked;
+    const gr = document.getElementById('bkGross'+i), tx = document.getElementById('bkTax'+i), us = document.getElementById('bkUsual'+i), pr = document.getElementById('bkPrin'+i), pt = document.getElementById('bkPrinTag'+i);
+    if (r.pay) { if (gr) r.pay.gross = gr.value.trim(); if (tx) { const t = tagResolve(tx.value); r.pay.tax = t==null ? tx.value.trim() : t; } if (us) r.pay.keep = !!us.checked; }
+    if (r.mort) { if (pr) r.mort.principal = pr.value.trim(); if (pt) { const t = tagResolve(pt.value); r.mort.tag = t==null ? pt.value.trim() : t; } }
     if (r.name !== r.name0 || r.tag !== r.tag0 || (r.note0 != null && r.note !== r.note0) || r.budget || r.rule || r.on===false) dirty = true; });
   if (p.plan.changes.some((c)=>!c.on) || p.plan.moves.some((m)=>!m.on) || p.plan.gone.some((x)=>x.on)) dirty = true;
   return dirty;
@@ -5841,7 +6019,7 @@ function settingsData(){
     ${state.pending.files.length>1?`<div class="sub" style="margin:8px 0 2px;font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted)">${esc(f.name)}</div>`:''}
     <div class="rows">${f.list.map((a)=>`
       <div class="row"><span class="k"><b>${esc(a.key)}</b> <span class="muted" style="font-size:11.5px">${esc(a.currency)}${a.exists?' · already here':''}</span></span>
-        <span class="v">${a.n}</span></div>`).join('')}${f.list.length?'':`<div class="hint" style="margin:0">${Array.isArray(f.file.ibond)?f.file.ibond.length+' rate announcements':Array.isArray(f.file.indices)?f.file.indices.length+' index levels':Array.isArray(f.file.sources)?f.file.sources.length+' retirement sources':Array.isArray(f.file.fuel)&&!Array.isArray(f.file.budgets)&&!Array.isArray(f.file.bills)?f.file.fuel.length+' fill-ups':Array.isArray(f.file.budgets)||Array.isArray(f.file.bills)?(f.file.budgets||[]).length+' budgets, '+(f.file.bills||[]).length+' bills':(f.file.names||[]).length+' known names'}</div>`}</div>`).join('') + `
+        <span class="v">${a.n}</span></div>`).join('')}${f.list.length?'':`<div class="hint" style="margin:0">${Array.isArray(f.file.ibond)?f.file.ibond.length+' rate announcements':Array.isArray(f.file.indices)?f.file.indices.length+' index levels':Array.isArray(f.file.sources)?f.file.sources.length+' retirement sources':Array.isArray(f.file.meter)&&!Array.isArray(f.file.fuel)&&!Array.isArray(f.file.budgets)&&!Array.isArray(f.file.bills)?f.file.meter.length+' meter rows':Array.isArray(f.file.fuel)&&!Array.isArray(f.file.budgets)&&!Array.isArray(f.file.bills)?f.file.fuel.length+' fill-ups':Array.isArray(f.file.budgets)||Array.isArray(f.file.bills)?(f.file.budgets||[]).length+' budgets, '+(f.file.bills||[]).length+' bills':(f.file.names||[]).length+' known names'}</div>`}</div>`).join('') + `
     <div style="margin-top:8px"><button class="chip" data-importmode="${state.importMode==='all'?'figures':'all'}" style="padding:2px 9px;font-size:11.5px"${LK()}>${state.importMode==='all'?'The book wins':'Keep my edits'}</button></div>
     <div class="btnrow" style="margin-top:8px">
       <button class="btn" data-importcancel="1" style="flex:0 0 auto;min-width:92px">Cancel</button>
@@ -6168,9 +6346,9 @@ function wire(){
     const pend=state.pending; if (!pend) return;
     try {
       const got = { accounts:0, ops:0, adjusted:0, names:0, removed:0, reset:0, touched:new Set() };
-      for (const f of pend.files) { const r = importFile(f.file, state.importMode); got.accounts+=r.accounts; got.removed+=r.removed||0; got.reset+=r.reset||0; got.ops+=r.ops; got.adjusted+=r.adjusted; got.names+=r.names; got.rates=(got.rates||0)+r.rates; got.levels=(got.levels||0)+(r.levels||0); got.srcs=(got.srcs||0)+(r.srcs||0); got.buds=(got.buds||0)+(r.buds||0); got.bills=(got.bills||0)+(r.bills||0); got.fills=(got.fills||0)+(r.fills||0); for (const t of r.touched) got.touched.add(t); }
+      for (const f of pend.files) { const r = importFile(f.file, state.importMode); got.accounts+=r.accounts; got.removed+=r.removed||0; got.reset+=r.reset||0; got.ops+=r.ops; got.adjusted+=r.adjusted; got.names+=r.names; got.rates=(got.rates||0)+r.rates; got.levels=(got.levels||0)+(r.levels||0); got.srcs=(got.srcs||0)+(r.srcs||0); got.buds=(got.buds||0)+(r.buds||0); got.bills=(got.bills||0)+(r.bills||0); got.fills=(got.fills||0)+(r.fills||0); got.meters=(got.meters||0)+(r.meters||0); for (const t of r.touched) got.touched.add(t); }
       state.pending=null;
-      state.imp={ msg:'Imported '+(pend.files.length>1?pend.files.length+' files: ':'')+got.accounts+' account'+(got.accounts===1?'':'s')+', '+got.ops+' operation'+(got.ops===1?'':'s')+(got.removed?', '+got.removed+' taken out':'')+(got.reset?', '+got.reset+' reset to the book':'')+(got.adjusted?', '+got.adjusted+' opening adjustment'+(got.adjusted===1?'':'s'):'')+(got.names?', '+got.names+' known name'+(got.names===1?'':'s'):'')+(got.rates?', '+got.rates+' rate announcement'+(got.rates===1?'':'s'):'')+(got.levels?', '+got.levels+' index level'+(got.levels===1?'':'s'):'')+(got.srcs?', '+got.srcs+' retirement source'+(got.srcs===1?'':'s'):'')+(got.buds?', '+got.buds+' budget'+(got.buds===1?'':'s'):'')+(got.bills?', '+got.bills+' bill'+(got.bills===1?'':'s'):'')+(got.fills?', '+got.fills+' fill-up'+(got.fills===1?'':'s'):'') };
+      state.imp={ msg:'Imported '+(pend.files.length>1?pend.files.length+' files: ':'')+got.accounts+' account'+(got.accounts===1?'':'s')+', '+got.ops+' operation'+(got.ops===1?'':'s')+(got.removed?', '+got.removed+' taken out':'')+(got.reset?', '+got.reset+' reset to the book':'')+(got.adjusted?', '+got.adjusted+' opening adjustment'+(got.adjusted===1?'':'s'):'')+(got.names?', '+got.names+' known name'+(got.names===1?'':'s'):'')+(got.rates?', '+got.rates+' rate announcement'+(got.rates===1?'':'s'):'')+(got.levels?', '+got.levels+' index level'+(got.levels===1?'':'s'):'')+(got.srcs?', '+got.srcs+' retirement source'+(got.srcs===1?'':'s'):'')+(got.buds?', '+got.buds+' budget'+(got.buds===1?'':'s'):'')+(got.bills?', '+got.bills+' bill'+(got.bills===1?'':'s'):'')+(got.fills?', '+got.fills+' fill-up'+(got.fills===1?'':'s'):'')+(got.meters?', '+got.meters+' meter row'+(got.meters===1?'':'s'):'') };
       commit(...got.touched);
     } catch (e) { state.pending=null; state.imp={ msg:e.message, bad:true }; render(); } });
 
@@ -6708,6 +6886,9 @@ function wire(){
   document.querySelectorAll('[data-bankclose]').forEach((el)=>el.onclick=()=>{ const p = state.page; if (!p) return;
     if (readBank() && !p.closeArm) { p.closeArm=true; render(); return; }
     state.page=null; render(); });
+  if (state.page && state.page.kind==='bank') { const a = acct(); state.page.plan.news.forEach((r, i)=>{
+    const g = document.getElementById('bkGross'+i), t = document.getElementById('bkTaxAmt'+i); if (g && t && r.pay && a) g.oninput = ()=>{ r.pay.gross = g.value.trim(); t.textContent = payTaxText(r, a); };
+    const p = document.getElementById('bkPrin'+i), n = document.getElementById('bkIntAmt'+i); if (p && n && r.mort && a) p.oninput = ()=>{ r.mort.principal = p.value.trim(); n.textContent = mortIntText(r, a); }; }); }
   document.querySelectorAll('[data-bkon]').forEach((el)=>el.onclick=()=>{ readBank(); const p = state.page; if (!p || p.kind!=='bank') return;
     const r = p.plan.news[+el.dataset.bkon]; if (!r) return; r.on = r.on===false; render(); });
   document.querySelectorAll('[data-bkfix]').forEach((el)=>el.onclick=()=>{ readBank(); const p = state.page; if (!p || p.kind!=='bank') return;
@@ -6717,9 +6898,20 @@ function wire(){
     const take = p.plan.news.filter((r)=>r.on!==false), fix = p.plan.changes.filter((c)=>c.on), mv = p.plan.moves.filter((m)=>m.on), out = p.plan.gone.filter((x)=>x.on);
     if (!take.length && !fix.length && !mv.length && !out.length) return;
     const bad = take.filter((r)=>r.badTag).map((r)=>r.tag); if (bad.length) { alert('No tag called ' + bad.map((t)=>'"'+t+'"').join(', ') + '.'); return; }
+    /* the splits: a gross over the net and a Taxes tag; a principal within the payment and a Savings tag */
+    for (const r of take) { const nm = r.name || r.name0;
+      if (r.pay && r.pay.gross!=='') { const g = num(r.pay.gross); if (!(g >= r.amount)) { alert(nm + ': the gross is the pay before tax, at least the net (' + money(r.amount, a.currency) + ').'); return; }
+        if (tagType(r.pay.tax)!=='Taxes') { alert(nm + ': the tax goes on a tag of a Taxes category' + (r.pay.tax ? ', not "' + r.pay.tax + '"' : '') + '.'); return; } }
+      if (r.mort && r.mort.principal!=='') { const pp = num(r.mort.principal); if (!(pp >= 0 && pp <= -r.amount)) { alert(nm + ': the principal is part of the payment, between 0 and ' + money(-r.amount, a.currency) + '.'); return; }
+        if (tagType(r.mort.tag)!=='Savings') { alert(nm + ': the principal goes on a tag of a Savings category' + (r.mort.tag ? ', not "' + r.mort.tag + '"' : '') + '.'); return; } } }
     const list = opsOf(a.key); let learned = false;
     for (const r of take) { const name = String(r.name||'').trim();
-      list.push({ id:uid(), date:r.date, name, amount:r.amount, note:r.note||'', tag:r.tag||'', splits:[], budget:r.budget||'', oneoff:false });
+      const splits = [];
+      if (r.pay && r.pay.gross!=='') { const g = num(r.pay.gross); if (g > r.amount) splits.push({ tag:r.pay.tax, amount:r2(r.amount - g) });
+        /* the usual pay, remembered: the next one of this net gets this gross */
+        if (r.pay.keep && name) { store.pay = store.pay || []; const have = payOf(name), v = { name, gross:g, net:r.amount, tax:r.pay.tax }; if (have) Object.assign(have, v); else store.pay.push(v); learned = true; } }
+      if (r.mort && r.mort.principal!=='') { const pp = num(r.mort.principal); if (pp > 0) splits.push({ tag:r.mort.tag, amount:-pp }); if (store.principalTag !== r.mort.tag) { store.principalTag = r.mort.tag; learned = true; } }
+      list.push({ id:uid(), date:r.date, name, amount:r.amount, note:r.note||'', tag:r.tag||'', splits, budget:r.budget||'', oneoff:false });
       if (r.rule && name && r.tag) { learnName(name, r.tag); learned = true; } }      /* ticked: this name under this tag, known from now on */
     /* the bank's own changes: a new amount, a new day, the posted wording; the ones it no longer has, taken out */
     for (const c of fix) Object.assign(c.o, { amount:c.r.amount, date:c.r.date, note:c.r.note });
@@ -6788,6 +6980,23 @@ function wire(){
     bills().splice(+el.dataset.billdelete, 1); state.bill=null; state.page=null; commit('Bills'); });
   /* gas: fill-ups */
   const FU_FIELDS = [['fuDate','date'], ['fuKm','km'], ['fuPrice','price'], ['fuAmt','amount']];
+  const readMeterForm = () => { for (const [id, k] of ME_FIELDS) { const n = document.getElementById(id); if (n) state.page[k] = n.value; } };
+  const openMeter = (kind, id) => { const m = id ? meter().find((x)=>x.id===id) : null; if (id && !m) return; const k = m ? m.kind : kind, lastR = meterOf('reading').slice(-1)[0];
+    const cur = m ? { from:m.from, to:m.to, kwh:String(m.kwh||''), amount:String(m.amount||''), offpeak:String(m.offpeak||''), count:String(m.count||'') }
+      : { from: k==='plan' ? TODAY() : lastR ? lastR.to : '', to: k==='plan' ? '' : TODAY(), kwh:'', amount:'', offpeak:'', count: k==='plan' ? '11' : '' };
+    state.page={ kind:'meter', mkind:k, id: m ? m.id : null, ...cur, was:{ ...cur }, closeArm:false, delArm:false, fresh:true }; render(); state.page.fresh=false; };
+  document.querySelectorAll('[data-meternew]').forEach((el)=>el.onclick=()=>{ if (!store.locked) openMeter(el.dataset.meternew==='plan' ? 'plan' : 'reading', null); });
+  document.querySelectorAll('[data-meteredit]').forEach((el)=>el.onclick=()=>{ if (!store.locked) openMeter(null, el.dataset.meteredit); });
+  if (state.page && state.page.kind==='meter') for (const [id, k] of ME_FIELDS) { const n = document.getElementById(id); if (n) n.oninput=()=>{ state.page[k]=n.value; state.page.closeArm=false; state.page.delArm=false; }; }
+  document.querySelectorAll('[data-meterclose]').forEach((el)=>el.onclick=()=>{ readMeterForm(); const p=state.page; if (meterDirty(p) && !p.closeArm) { p.closeArm=true; p.delArm=false; render(); return; } state.page=null; render(); });
+  document.querySelectorAll('[data-metersave]').forEach((el)=>el.onclick=()=>{ readMeterForm(); const p=state.page;
+    const m = meterClean({ kind:p.mkind, from:p.from, to:p.to, kwh:p.kwh, amount:p.amount, offpeak:p.offpeak, count:p.count, note: p.id ? (meter().find((x)=>x.id===p.id)||{}).note : '' });
+    if (!m) { alert(p.mkind==='plan' ? 'The first and last day of the contract, the monthly payment and how many payments.' : 'The first and last day of the period, and its kWh.'); render(); return; }
+    if (meter().some((x)=>x.id!==p.id && meterKey(x)===meterKey(m))) { alert(p.mkind==='plan' ? 'A contract starting that day is here already.' : 'That period is here already.'); render(); return; }
+    const have = p.id && meter().find((x)=>x.id===p.id); if (have) Object.assign(have, m); else meter().push({ id: uid(), ...m });
+    state.page=null; commit('Meter'); });
+  document.querySelectorAll('[data-meterdelete]').forEach((el)=>el.onclick=()=>{ const p=state.page; if (!p.delArm) { p.delArm=true; p.closeArm=false; render(); return; }
+    store.meter = meter().filter((m)=>m.id!==el.dataset.meterdelete); state.page=null; commit('Meter'); });
   const readFuelForm = () => { for (const [id, k] of FU_FIELDS) { const n = document.getElementById(id); if (n) state.page[k] = n.value; } };
   const openFuel = (id) => { const i = id==null ? -1 : fuel().findIndex((f)=>f.id===id), f = i<0 ? null : fuel()[i], last = fuelSorted().slice(-1)[0];
     const cur = f ? { date:f.date, km:String(f.km), price:String(f.price), amount:String(f.amount) } : { date:TODAY(), km:'', price:'', amount:'' };
