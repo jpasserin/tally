@@ -394,9 +394,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=212"></script>
+<script src="backend.js?v=213"></script>
 <script>
-const APP_VERSION="212";
+const APP_VERSION="213";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -638,6 +638,9 @@ const propProceeds = (a) => r2(opsOf(a.key).filter((o)=>o.kind==='Sale').reduce(
 const propEquityAt = (a, end) => propSoldBy(a, end) ? 0 : r2(propShare(a) * (propValueAt(a, end) - propOwedAt(a, end)));
 /* A PEL (Plan Epargne Logement) is fed for ten years from its opening, then
    kept up to five more without a deposit, at a rate fixed for life. */
+/* A cash account may earn interest: its rate, gross a year (none is 0%). */
+const cashRate = (a) => a && a.type==='Cash' && +a.rate > 0 ? +a.rate : 0;
+const rateText = (r) => String(Math.round(r*10000)/10000) + '%';
 const isPel = (a) => a && a.type==='PEL';
 const addYears = (d, n) => d && /^\d{4}-\d{2}-\d{2}$/.test(d) ? (+d.slice(0,4)+n) + d.slice(4) : '';
 const pelLine = (a) => !isPel(a) || !a.opened ? '' : `opened ${dLabel(a.opened)} · ${a.rate!=null?a.rate+'% gross':'no rate'} · paid in until ${dLabel(addYears(a.opened, 10))} · ends ${dLabel(addYears(a.opened, 15))}`;
@@ -926,7 +929,7 @@ function configTab(){
       .concat(closedYear()!=null ? [row({ Kind:'closed', Name:String(closedYear()), Type: store.lockClosed ? 'locked' : 'open' })] : [])
       .concat(store.updatedAt ? [row({ Kind:'updated', Name:store.updatedAt })] : [])
       .concat(store.accounts.map((a)=>row({ Kind:'account', Name:a.key, Type:a.type, Currency:a.currency, Owners:a.owners.join(', '), Category:a.category, Opening:a.opening||0, Closed:isProp(a)&&/^\d{4}-\d{2}-\d{2}/.test(a.sold||'')?a.sold:(a.closed?'yes':''),
-        Opened:isPel(a)?(a.opened||''):'', Rate:isPel(a)&&a.rate!=null?a.rate:'',
+        Opened:isPel(a)?(a.opened||''):'', Rate:isPel(a)&&a.rate!=null?a.rate:cashRate(a)||'',
         Share:isProp(a)&&a.share!=null?a.share:'', Mortgage:isProp(a)&&a.mortgage?JSON.stringify(a.mortgage):'', Bought:isProp(a)?(a.bought||''):'',
         Openings:a.openings&&Object.keys(a.openings).length?JSON.stringify(a.openings):'', Policy:(isLife(a)||isOpt(a))&&a.policy?JSON.stringify(a.policy):'', Facts:a.facts&&Object.keys(a.facts).length?JSON.stringify(a.facts):'' })))
       .concat(store.accounts.filter((a)=>isFund(a) || isNotes(a)).flatMap((a)=>fundsOf(a).map((f)=>row({ Kind:'fund', Name:f.name, Type:f.kind, Tags:f.index||'', Account:a.key, Policy: f.terms && typeof f.terms==='object' && Object.keys(f.terms).length ? JSON.stringify(f.terms) : '' }))))
@@ -1134,6 +1137,7 @@ function readConfig(tab){
       facts: (()=>{ try { const f = JSON.parse(col(r,'Facts')||'null'); return f && typeof f==='object' ? f : undefined; } catch (e) { return undefined; } })(),
       ...(type==='Life' || type==='Options' ? { policy: (()=>{ try { const p = JSON.parse(col(r,'Policy')||'null'); return p && typeof p==='object' ? p : null; } catch (e) { return null; } })() } : {}),
       ...(type==='PEL' ? { opened: String(col(r,'Opened')||'').slice(0,10), rate: isFinite(num(col(r,'Rate'))) ? num(col(r,'Rate')) : null } : {}),
+      ...(type==='Cash' && num(col(r,'Rate')) > 0 ? { rate: num(col(r,'Rate')) } : {}),
       ...(type==='Property' ? { bought: String(col(r,'Bought')||'').slice(0,10), sold: isDay(col(r,'Closed')) ? dayOf(col(r,'Closed')) : '', share: isFinite(num(col(r,'Share'))) ? num(col(r,'Share')) : 100, mortgage: (()=>{ try { const m = JSON.parse(col(r,'Mortgage')||'null'); return m && m.principal ? m : null; } catch (e) { return null; } })() } : {}) });
     if (kind==='fund') { const acc = accounts.find((x)=>same(x.key, col(r,'Account'))); if (acc) { const fk = col(r,'Type')==='invested' ? 'invested' : col(r,'Type')==='note' ? 'note' : 'cash';
       const f = { name, kind: fk, index: col(r,'Tags') }; try { const t = JSON.parse(col(r,'Policy')||'null'); if (t && typeof t==='object') f.terms = t; } catch (e) {} fundsOf(acc).push(f); } }
@@ -1239,10 +1243,12 @@ function importFile(j, mode){
         opening:isFinite(+a.opening)?+a.opening:0, closed:!!a.closed, funds:[],
         ...(year && !['Fund','Property','Life','Bond','Options','Notes'].includes(a.type) && isFinite(+a.opening) && (((j.ops && j.ops[a.key]) || []).length || a.closed) ? { openings: { [year]: r2(+a.opening) } } : {}),
         ...(a.type==='PEL' ? { opened: /^\d{4}-\d{2}-\d{2}/.test(a.opened||'') ? a.opened.slice(0,10) : '', rate: isFinite(+a.rate) ? +a.rate : null } : {}),
+        ...((a.type||'Cash')==='Cash' && +a.rate > 0 ? { rate: +a.rate } : {}),
         ...(a.type==='Life' || a.type==='Options' ? { policy: a.policy && typeof a.policy==='object' ? a.policy : null } : {}),
         ...(a.type==='Property' ? { share: isFinite(+a.share) && +a.share > 0 ? +a.share : 100, bought: /^\d{4}-\d{2}-\d{2}/.test(a.bought||'') ? a.bought.slice(0,10) : '', sold: /^\d{4}-\d{2}-\d{2}/.test(a.sold||'') ? a.sold.slice(0,10) : '',
           mortgage: mortOf(a.mortgage) } : {}) });
       accounts++;
+    } else if (known.type==='Cash' && !cashRate(known) && +a.rate > 0) { known.rate = +a.rate; touched.add('Config');
     } else if (isPel(known)) {
       /* a plan's terms, when the book names them and the app does not know them yet */
       if (!known.opened && /^\d{4}-\d{2}-\d{2}/.test(a.opened||'')) known.opened = a.opened.slice(0,10);
@@ -5139,7 +5145,7 @@ function opSheet(p, a){
     </div>
   </div>`;
 }
-const accountDirty = (p) => JSON.stringify([p.key.trim(), p.currency, p.owners, p.category, p.type, p.opening, p.closed, tidyFacts(p.facts)]) !== JSON.stringify([p.was.key, p.was.currency, p.was.owners, p.was.category, p.was.type, p.was.opening, p.was.closed, tidyFacts(p.was.facts)]);
+const accountDirty = (p) => JSON.stringify([p.key.trim(), p.currency, p.owners, p.category, p.type, p.opening, p.closed, tidyFacts(p.facts), String(p.rate||'')]) !== JSON.stringify([p.was.key, p.was.currency, p.was.owners, p.was.category, p.was.type, p.was.opening, p.was.closed, tidyFacts(p.was.facts), String(p.was.rate||'')]);
 /* the facts kept about an account, trimmed, empty ones dropped; contacts are
    lists per kind - as many websites, phones, emails, managers as needed */
 const FACT_KEYS = ['institution','number','contact','access','tax','death','notes'];
@@ -5193,6 +5199,7 @@ function accountSheet(p){
         <div class="field" style="flex:1"><label>Opened</label><input id="aOpened" type="date" value="${esc(p.opened||'')}"></div>
         <div class="field" style="flex:1"><label>Rate % gross</label><input id="aRate" inputmode="decimal" value="${esc(p.rate==null?'':p.rate)}" style="text-align:right"></div>
       </div>` : ''}
+      ${p.type==='Cash' ? `<div class="field"><label>Interest rate % gross a year</label><input id="aRate" inputmode="decimal" value="${esc(p.rate==null?'':p.rate)}" placeholder="0" style="text-align:right"></div>` : ''}
       ${p.type==='Property' ? `<div class="btnrow">
         <div class="field" style="flex:1"><label>Bought on</label><input id="aBought" type="date" value="${esc(p.bought||'')}"></div>
         <div class="field" style="flex:1"><label>Your share %</label><input id="aShare" inputmode="decimal" value="${esc(p.share==null||p.share===''?'100':p.share)}" style="text-align:right"></div>
@@ -5977,6 +5984,7 @@ function situationPage(){
   /* an item of the grid: a label over its value; a long one takes the row */
   const line = (k, v) => v ? `<div class="${String(v).length > 34 ? 'wide' : ''}"><div class="sub" style="text-transform:uppercase;letter-spacing:.4px;font-size:10px">${esc(k)}</div><div class="k" style="white-space:normal">${esc(v)}</div></div>` : '';
   const extra = (a) => {
+    if (cashRate(a)) return [['Interest', rateText(cashRate(a)) + ' gross a year']];
     if (isPel(a)) return [['Plan', [a.opened ? 'opened ' + dLabel(a.opened) : '', a.rate!=null ? pct(a.rate) + ' gross' : ''].filter(Boolean).join(' · ')]];
     if (isBond(a)) return [['Bonds', bondsHeld(a, day).map((b)=>ymLabel(b.issue) + ' · ' + money(b.face, a.currency) + ' at ' + pct(b.fixed) + ' fixed · worth ' + money(bondWorth(b, ym).shown, a.currency)).join('; ')]];
     if (isLife(a)) { const P = a.policy || {}; return [['Policy', [P.insurer, P.product, P.number ? 'number ' + P.number : '', P.policyDate ? 'dated ' + dLabel(P.policyDate) : ''].filter(Boolean).join(' · ')], ['Premiums', [P.premium ? money(P.premium, a.currency) + ' a year' : '', P.pua ? 'paid-up additions ' + money(P.pua, a.currency) + ' a year' : ''].filter(Boolean).join(' · ')]]; }
@@ -6548,15 +6556,17 @@ function wire(){
     const a = cur ? { ...cur, owners:p.owners.slice(), category:p.category, opening:num(p.opening||'0'), closed:!!p.closed, funds }
       : { key:p.key.trim(), currency:p.currency, owners:p.owners.slice(), category:p.category, type:p.type, opening:num(p.opening||'0'), closed:false, funds };
     if (a.type==='PEL') { a.opened = String(p.opened||'').trim(); a.rate = String(p.rate||'').trim()==='' ? null : num4(p.rate); }
+    if (a.type==='Cash') { const r = String(p.rate||'').trim()==='' ? 0 : num4(p.rate); if (r) a.rate = r; else delete a.rate; }
     if (a.type==='Property') { a.share = String(p.share||'').trim()==='' ? 100 : num(p.share); a.bought = String(p.bought||'').trim(); a.sold = String(p.sold||'').trim(); if (a.sold) a.closed = true; if (a.mortgage===undefined) a.mortgage = null; }
     const facts = tidyFacts(p.facts); if (Object.keys(facts).length) a.facts = facts; else delete a.facts;
     try { checkAccount(a, cur);
+      if (a.type==='Cash' && a.rate!=null && !(a.rate > 0 && a.rate < 100)) throw new Error('A rate between 0 and 100.');
       if (a.type==='Property' && !(a.share > 0 && a.share <= 100)) throw new Error('A share between 0 and 100.');
       if (a.type==='Property' && !/^\d{4}-\d{2}-\d{2}$/.test(a.bought)) throw new Error('The day it was bought.');
       if (a.type==='PEL') { if (!/^\d{4}-\d{2}-\d{2}$/.test(a.opened)) throw new Error('The day the plan was opened.'); if (a.rate!=null && !(a.rate>=0)) throw new Error('A rate.'); }
       if (a.type==='Fund') { for (const f of funds) { if (!f.name) throw new Error('Every fund needs a name.'); if (funds.filter((x)=>same(x.name, f.name)).length>1) throw new Error('"'+f.name+'" twice.'); } }
     } catch (e) { alert(e.message); render(); return; }
-    if (cur) Object.assign(cur, a); else { store.accounts.push(a); store.ops[a.key] = []; }
+    if (cur) { Object.assign(cur, a); for (const k of ['rate','facts']) if (!(k in a)) delete cur[k]; } else { store.accounts.push(a); store.ops[a.key] = []; }
     state.page=null; commit('Config', a.key); });
   document.querySelectorAll('[data-acccontadd]').forEach((el)=>el.onclick=()=>{ readAcc(); const F = state.page.facts; F.contacts = F.contacts || {}; F.contacts[el.dataset.acccontadd] = (F.contacts[el.dataset.acccontadd]||[]).concat(['']); render(); });
   document.querySelectorAll('[data-accclose]').forEach((el)=>el.onclick=()=>{
