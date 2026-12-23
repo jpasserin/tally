@@ -394,9 +394,9 @@
 </div>
 <nav id="nav"></nav>
 
-<script src="backend.js?v=214"></script>
+<script src="backend.js?v=215"></script>
 <script>
-const APP_VERSION="214";
+const APP_VERSION="215";
 const BK = window.TallyBackend;
 
 /* ------------------------------------------------------------------ store --
@@ -4923,6 +4923,7 @@ function bankSheet(p, a){
         </div>` : ''}
         <div class="bkn bkmore" style="margin-top:4px;align-items:center;padding-left:26px"><div style="flex:3;display:flex;min-width:0">${budgetBox('bkBud'+i, r.budget||'')}</div>
           <div class="bkt" style="align-items:center">${r.tag0 ? '' : `<label class="switch mini" style="margin:0;justify-content:flex-start;gap:6px"><input type="checkbox" id="bkRule${i}"${r.rule?' checked':''}><span class="track"></span><span>Make rule</span></label>`}</div></div>
+        ${r.amount < 0 ? `<div class="bkn" style="margin-top:4px;padding-left:26px"><label class="switch mini" style="margin:0;justify-content:flex-start;gap:6px"><input type="checkbox" id="bkTbr${i}"${r.tbr?' checked':''}><span class="track"></span><span>To be reimbursed</span></label></div>` : ''}
       </div>`; }).join('')}`).join('') : `<div class="hint">Nothing new.</div>`}
       ${section('Changed by the bank', 'the same card payment, another amount', pl.changes.map((c,i)=>fixRow('changes', c, i, `<span style="${col(c.o.amount)};opacity:.6;text-decoration:line-through">${money(c.o.amount, a.currency)}</span> <span style="${col(c.r.amount)}">${money(c.r.amount, a.currency)}</span>`, dLabel(c.o.date) + (c.o.date!==c.r.date ? ' → ' + dLabel(c.r.date) : ''))).join(''))}
       ${section('Moved by the bank', 'another day or posted', pl.moves.map((m,i)=>fixRow('moves', m, i, `<span style="${col(m.o.amount)}">${money(m.o.amount, a.currency)}</span>`, dLabel(m.o.date) + (m.o.date!==m.r.date ? ' → ' + dLabel(m.r.date) : ' · posted'))).join(''))}
@@ -4945,6 +4946,7 @@ function readBank(){
   p.plan.news.forEach((r,i)=>{ const nm = document.getElementById('bkName'+i), tg = document.getElementById('bkTag'+i), bd = document.getElementById('bkBud'+i), rl = document.getElementById('bkRule'+i), nt = document.getElementById('bkNote'+i);
     if (nm) r.name = nm.value; if (nt) r.note = nt.value.replace(/\s+/g, ' ').trim(); if (tg) { const t = tagResolve(tg.value); r.tag = t==null ? tg.value.trim() : t; r.badTag = t==null; }
     if (bd) r.budget = bd.value || ''; if (rl) r.rule = !!rl.checked;
+    const tb = document.getElementById('bkTbr'+i); if (tb) r.tbr = !!tb.checked;
     const gr = document.getElementById('bkGross'+i), tx = document.getElementById('bkTax'+i), us = document.getElementById('bkUsual'+i), pr = document.getElementById('bkPrin'+i), pt = document.getElementById('bkPrinTag'+i);
     if (r.pay) { if (gr) r.pay.gross = gr.value.trim(); if (tx) { const t = tagResolve(tx.value); r.pay.tax = t==null ? tx.value.trim() : t; } if (us) r.pay.keep = !!us.checked; }
     if (r.mort) { if (pr) r.mort.principal = pr.value.trim(); if (pt) { const t = tagResolve(pt.value); r.mort.tag = t==null ? pt.value.trim() : t; } }
@@ -7010,14 +7012,15 @@ function wire(){
       if (r.mort && r.mort.principal!=='') { const pp = num(r.mort.principal); if (!(pp >= 0 && pp <= -r.amount)) { alert(nm + ': the principal is part of the payment, between 0 and ' + money(-r.amount, a.currency) + '.'); return; }
         if (tagType(r.mort.tag)!=='Savings') { alert(nm + ': the principal goes on a tag of a Savings category' + (r.mort.tag ? ', not "' + r.mort.tag + '"' : '') + '.'); return; }
         if (!isMortIntTag(r.tag)) { alert(nm + ': the interest goes on Mortgage Interest or Mortgage' + (r.tag ? ', not "' + r.tag + '"' : '') + (mortTagGuess('') ? '' : ' - add one of those tags first') + '.'); return; } } }
-    const list = opsOf(a.key); let learned = false;
+    const list = opsOf(a.key); let learned = false, marked = false;
     for (const r of take) { const name = String(r.name||'').trim();
       const splits = [];
       if (r.pay && r.pay.gross!=='') { const g = num(r.pay.gross); if (g > r.amount) splits.push({ tag:r.pay.tax, amount:r2(r.amount - g) });
         /* the usual pay, remembered: the next one of this net gets this gross */
         if (r.pay.keep && name) { store.pay = store.pay || []; const have = payOf(name), v = { name, gross:g, net:r.amount, tax:r.pay.tax }; if (have) Object.assign(have, v); else store.pay.push(v); learned = true; } }
       if (r.mort && r.mort.principal!=='') { const pp = num(r.mort.principal); if (pp > 0) splits.push({ tag:r.mort.tag, amount:-pp }); if (store.principalTag !== r.mort.tag) { store.principalTag = r.mort.tag; learned = true; } }
-      list.push({ id:uid(), date:r.date, name, amount:r.amount, note:r.note||'', tag:r.tag||'', splits, budget:r.budget||'', oneoff:false });
+      const id = uid(); list.push({ id, date:r.date, name, amount:r.amount, note:r.note||'', tag:r.tag||'', splits, budget:r.budget||'', oneoff:false });
+      if (r.tbr && r.amount < 0) { addKey(TBR + id); marked = true; }      /* paid for someone else: waiting in Account ▸ Reimburse */
       if (r.rule && name && r.tag) { learnName(name, r.tag); learned = true; } }      /* ticked: this name under this tag, known from now on */
     /* the bank's own changes: a new amount, a new day, the posted wording; the ones it no longer has, taken out */
     for (const c of fix) Object.assign(c.o, { amount:c.r.amount, date:c.r.date, note:c.r.note });
@@ -7025,7 +7028,7 @@ function wire(){
     if (out.length) { const ids = new Set(out.map((x)=>x.o.id)); for (let j = list.length - 1; j >= 0; j--) if (ids.has(list[j].id)) list.splice(j, 1); }
     state.page=null; if (learned) markDirty('Config'); touchUpdated();
     const asked = take.length ? askReimb(list.slice(list.length - take.length).map((o)=>o.id)) : false;
-    commit(a.key); if (asked) state.page.fresh=false; });
+    if (marked) commit(a.key, 'Dismissed'); else commit(a.key); if (asked) state.page.fresh=false; });
   document.querySelectorAll('[data-opsave]').forEach((el)=>el.onclick=()=>{
     readOp(); const p=state.page, a=acct(); if (!a) return;
     if (closedGuard(p.date, p.id && opDateById(p.id))) return;
